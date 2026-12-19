@@ -180,6 +180,7 @@ Common setups (full versions in [CONFIG.md section 9](CONFIG_en.md#9-examples)):
 | Several proxies, use the fastest; some sites on a fixed exit | `[[groups]]` with `strategy = "least-latency"`; a second group with `strategy = "hash"`, pointed to by a rule's `group` |
 | Block some domains | `action = "block"` |
 | The program must listen on a port already taken on the host | `host_ports_exclude = [port]` |
+| Reaching the host's IP or Docker containers | `localnet` lists the networks of the host and of Docker, such as `["172.16.0.0/12"]`; see [Reaching the host's IP and Docker containers](#reaching-the-hosts-ip-and-docker-containers) |
 
 ### Multiple proxies and load balancing
 
@@ -259,8 +260,25 @@ alice ALL=(root) NOPASSWD: /usr/local/bin/proxytun __proxytun_root_setup *
 | `[::]:P` | `127.0.0.1:P` and `[::1]:P` |
 
 - Port 53 is not forwarded (DNS must be answered by the fake DNS).
-- Ports opened on the host after startup are not visible; restart the program when needed.
+- Ports opened on the host after startup cannot be reached through `127.0.0.1`: for loopback-only ones, restart the program when needed; those listening on `0.0.0.0` / `[::]`
+  (as ports published by Docker with `-p` do) can be reached through the host's IP instead, see the next section.
 - If the program wants to listen on the same port itself, that fails (`EADDRINUSE`); exclude the port with `host_ports_exclude`, or use `--no-host-ports`.
+
+### Reaching the host's IP and Docker containers
+
+proxytun never goes direct to any address on its own: a connection no rule matches goes through the proxy. When connecting to the host's IP (such as WSL's `172.25.x.x`) or a container IP (such as `172.17.0.2`),
+the proxy can rarely reach it (Clash on Windows cannot reach `docker0` inside WSL, so the connection gets an empty reply once the proxy gives up), and even when it can, it is a detour.
+Put these networks in `localnet`, and proxytun connects to them directly from the host:
+
+```toml
+localnet = ["172.16.0.0/12"]   # Docker's default networks and WSL2's eth0 usually lie in this range
+```
+
+- Check the actual networks first with `ip -4 addr` and `docker network inspect <network> -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}'`, and add those outside it separately.
+- Write the whole range, not single addresses: Docker networks created later and addresses WSL changes after a restart stay inside it, so the config needs no change. After changing `localnet`, `kill -HUP <pid>` applies it.
+- Only list networks that really are on the host or the local network: targets in `localnet` skip the rules and never go through the proxy; do not list private networks that can only be reached through the proxy (a company network, say).
+- Connecting through the host's IP does not go through host port forwarding, so ports opened after proxytun started (a newly published container port, say) can be reached too.
+- Container IPs of rootless Docker live in rootlesskit's own network namespace, which the host itself cannot reach, so listing them in `localnet` does not help: publish the port with `-p` and connect through the host's IP.
 
 ### Debugging tools
 
@@ -445,7 +463,8 @@ CHANGELOG.md           changes per version, used as the release notes
 | Throughput does not go up | The rate line of `kill -USR1`; if the thread named `tun` in `top -H -p <pid>` is near 100%, proxytun's own limit (about 1 GB/s) is reached; otherwise the bottleneck is the proxy |
 | Domains do not resolve / resolve slowly | The `dns:` lines of `-v`; `dns_forward_failed` in the stats (warned the first time the upstream does not answer); check `upstream_dns` |
 | The proxy sees an IP instead of a domain | The program did not go through the fake DNS (DoH, hard-coded IP, resolving through nscd / systemd-resolved): is the port in `sniff_ports`? Is the address a private address, or covered by an `ip-cidr` rule (neither is sniffed)? |
-| The program cannot reach the local `127.0.0.1:P` | Was the service started after proxytun? Is the port in `host_ports_exclude`, or is `--no-host-ports` in use? The startup log lists the forwarded ports |
+| The program cannot reach the local `127.0.0.1:P` | Was the service started after proxytun (then restart, or connect through the host's IP, see [Reaching the host's IP and Docker containers](#reaching-the-hosts-ip-and-docker-containers))? Is the port in `host_ports_exclude`, or is `--no-host-ports` in use? The startup log lists the forwarded ports |
+| Connecting to the host's IP, a container IP and the like gives an empty reply after a long wait (curl says `Empty reply from server`) | The log shows `decision=Proxy` for that connection: the address went to the proxy, which cannot reach it. Put the network in `localnet`, see [Reaching the host's IP and Docker containers](#reaching-the-hosts-ip-and-docker-containers) |
 | Listening inside the namespace fails with `EADDRINUSE` | A service on the host has the same port and was forwarded in: exclude it with `host_ports_exclude` |
 | Connections hang | The drop counters in the stats: `dropped_no_flow` (TCP packets with no matching connection), `dropped_table_full` (NAT table full), `relays_refused` (the limit of concurrently relayed connections is reached; a warning at startup states the limit; with CentOS 7's default fd limit of 4096 it is about 1870), `dropped_dns_busy` (1024 DNS queries already in flight), `dropped_unparsed` (IPv6, fragments), `dropped_other_proto` (ICMP etc.) |
 

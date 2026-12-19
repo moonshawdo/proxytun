@@ -216,6 +216,7 @@ TUN 不设持久标志,fd 关闭即由内核删除;命名空间没有名字，�
 - **MTU**:65520。包只在本机内核与 proxytun 之间流转，包越大用户态处理的包数越少。
 - **localnet / 程序自己的代理**:由 `Policy::is_passthrough` 判定，命中的目标由 proxytun 直连，不走规则与代理(避免代理套代理)。
   `localnet` 默认为空：命名空间里的 `127.0.0.0/8` 是它自己的回环，到不了 proxytun,写进去也不起作用。
+  也不自动把主机自己的地址与直连网段当成 `localnet`:直连与否由用户写明，没有规则命中就走代理;连本机 IP、Docker 容器的写法见 README。
   程序环境变量里的代理(`http_proxy`、`https_proxy`、`all_proxy`)照样放行;不写端口时 `http://` 与无 scheme 的同时登记 80 和 1080
   (curl、git 连 1080,pip、Go、wget、npm、apt 连 80),socks 为 1080,`https://` 为 443。
   `direct_to_proxies`(默认开):`[[proxies]]` 的 IP+端口并入同一张放行表，程序自己连这些代理(它自己的代理设置、`curl -x`)

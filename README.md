@@ -180,6 +180,7 @@ action = "proxy"                 # 可写 group = "<组名>"
 | 多个代理选最快的，个别网站固定出口 | `[[groups]]` 的 `strategy = "least-latency"`;另建 `strategy = "hash"` 的组，用规则的 `group` 指过去 |
 | 阻断某些域名 | `action = "block"` |
 | 程序要监听主机上已占用的端口 | `host_ports_exclude = [端口]` |
+| 连本机 IP、Docker 容器 | `localnet` 写本机与 Docker 所在的网段，如 `["172.16.0.0/12"]`,见[访问本机 IP 与 Docker 容器](#访问本机-ip-与-docker-容器) |
 
 ### 多代理与负载均衡
 
@@ -259,8 +260,25 @@ alice ALL=(root) NOPASSWD: /usr/local/bin/proxytun __proxytun_root_setup *
 | `[::]:P` | `127.0.0.1:P` 与 `[::1]:P` |
 
 - 53 端口不转发(DNS 必须由假 DNS 应答)。
-- 启动之后主机上新开的端口看不到，需要时重启程序。
+- 启动之后主机上新开的端口经 `127.0.0.1` 连不上：只监听回环的，需要时重启程序;监听在 `0.0.0.0` / `[::]` 上的
+  (Docker 用 `-p` 发布的端口就是),可以改连本机 IP,见下一节。
 - 程序要在同一端口上自己监听会失败(`EADDRINUSE`),用 `host_ports_exclude` 排除，或 `--no-host-ports`。
+
+### 访问本机 IP 与 Docker 容器
+
+proxytun 不会自动直连任何地址，没有规则命中的连接一律走代理。连本机 IP(如 WSL 的 `172.25.x.x`)或容器 IP(如 `172.17.0.2`)时，
+代理多半到不了(Windows 上的 Clash 连不到 WSL 里的 `docker0`,连接要等代理放弃后得到空回复),即使到得了也要绕一圈。
+建议把这些网段写进 `localnet`,由 proxytun 从主机直连:
+
+```toml
+localnet = ["172.16.0.0/12"]   # Docker 默认的网段与 WSL2 的 eth0 通常都在这一段里
+```
+
+- 先用 `ip -4 addr` 和 `docker network inspect <网络名> -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}'` 看实际网段，不在其中的单独加上。
+- 写整段而不是单个地址：之后新建的 Docker 网络、WSL 重启后变了的地址仍在段内，不用改配置。改了 `localnet` 后 `kill -HUP <pid>` 即可生效。
+- 只写确实在本机或本地网络里的网段:`localnet` 里的目标不看规则、从不经代理;要经代理才能到的私有网段(如公司内网)不要写进去。
+- 连本机 IP 不经过主机端口转发,proxytun 启动后才开的端口(比如新发布的容器端口)也能连。
+- rootless Docker 的容器 IP 在 rootlesskit 自己的网络命名空间里，主机本身就连不到，写进 `localnet` 也没用：用 `-p` 发布端口，经本机 IP 连。
 
 ### 调试工具
 
@@ -445,7 +463,8 @@ CHANGELOG.md           各版本的改动(英文),即 Release 的发布说明
 | 吞吐上不去 | `kill -USR1` 的速率行;`top -H -p <pid>` 里名为 `tun` 的线程接近 100% 时，是到了 proxytun 本身的上限(约 1 GB/s),否则瓶颈在代理 |
 | 域名解析不了 / 很慢 | `-v` 的 `dns:` 行;统计里的 `dns_forward_failed`(上游第一次不应答时会 warn);检查 `upstream_dns` |
 | 代理端看到的是 IP 而不是域名 | 程序没有经过假 DNS(DoH、硬编码 IP、经 nscd / systemd-resolved 解析):端口在 `sniff_ports` 里吗?地址是内网地址或有 `ip-cidr` 规则吗(这两种不嗅探)? |
-| 程序连不上本机的 `127.0.0.1:P` | 服务是不是在 proxytun 启动之后才开的?端口是否在 `host_ports_exclude` 里、是否用了 `--no-host-ports`?启动日志列出了转发的端口 |
+| 程序连不上本机的 `127.0.0.1:P` | 服务是不是在 proxytun 启动之后才开的(是的话重启，或改连本机 IP,见[访问本机 IP 与 Docker 容器](#访问本机-ip-与-docker-容器))?端口是否在 `host_ports_exclude` 里、是否用了 `--no-host-ports`?启动日志列出了转发的端口 |
+| 连本机 IP、容器 IP 等很久后空回复(curl 报 `Empty reply from server`) | 日志里该连接是 `decision=Proxy`:地址被送去了代理，代理到不了。把网段写进 `localnet`,见[访问本机 IP 与 Docker 容器](#访问本机-ip-与-docker-容器) |
 | 程序在命名空间里监听报 `EADDRINUSE` | 主机上同一端口有服务，被转发进来了:`host_ports_exclude` 排除它 |
 | 连接卡住 | 统计里的丢弃计数:`dropped_no_flow`(找不到连接的 TCP 包)、`dropped_table_full`(地址改写表满)、`relays_refused`(同时中继的连接已达上限，启动时 warn 写明上限;CentOS 7 默认 fd 上限 4096 约 1870 条)、`dropped_dns_busy`(同时处理的 DNS 查询已达 1024 个)、`dropped_unparsed`(IPv6、分片)、`dropped_other_proto`(ICMP 等) |
 

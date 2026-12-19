@@ -216,6 +216,7 @@ The TUN has no persist flag, so the kernel deletes it when the fd is closed; the
 - **MTU**: 65520. Packets only travel between the local kernel and proxytun; the larger the packets, the fewer packets user space has to handle.
 - **localnet / the program's own proxy**: `Policy::is_passthrough` decides; matching targets are connected to directly by proxytun, bypassing rules and proxies (avoiding a proxy behind a proxy).
   `localnet` is empty by default: `127.0.0.0/8` in the namespace is the namespace's own loopback, which never reaches proxytun, so listing it does nothing.
+  Nor are the host's own addresses and on-link networks treated as `localnet` automatically: going direct is for the user to state, and with no matching rule a connection goes through the proxy; the README shows what to write for the host's IP and Docker containers.
   Proxies in the program's environment variables (`http_proxy`, `https_proxy`, `all_proxy`) are passed through as well; without a port, `http://` and scheme-less ones register both 80 and 1080
   (curl and git connect to 1080; pip, Go, wget, npm and apt connect to 80), socks registers 1080, `https://` registers 443.
   `direct_to_proxies` (on by default): the IP+port of each `[[proxies]]` entry is added to the same passthrough table, so when the program itself connects to these proxies (its own proxy settings, `curl -x`)
