@@ -56,11 +56,11 @@ sequenceDiagram
     Note over H: 检查: socket 的创建者是自己 4 层以内的祖先且属于 SUDO_UID<br/>uid/gid 取自 SO_PEERCRED, 附加组取自它的 /proc<br/>安全上下文、seccomp 与调用者相同, 自己未被跟踪<br/>读出调用者的 16 项资源限制
     H->>H: 建空的网络 + 挂载命名空间
     H->>C: fork (此时还是 root)
-    Note over C: use_pty 时先 setsid 离开 sudo 的会话<br/>资源限制设为调用者的值<br/>降为调用者: 附加组, gid, uid<br/>会话 keyring: root 的换新的<br/>确认没有能力, 设 no_new_privs<br/>降权之后才读排队的请求与 fd
+    Note over C: use_pty 时先 setsid 离开 sudo 的会话<br/>资源限制设为调用者的值<br/>降为调用者: 附加组, gid, uid<br/>会话 keyring: root 的换新的<br/>确认没有能力, 设 no_new_privs<br/>以用户身份 fork 端口代理 port-agent<br/>降权之后才读排队的请求与 fd
     C->>H: 请求原文 (只有字节, 经管道)
     Note over C: umask, stdio, 工作目录, 环境
     Note over H: 逐项重新校验请求<br/>配置命名空间: resolv.conf, TUN, 地址, 路由, 监听<br/>把程序放进 proxytun 的进程组
-    H-->>PT: TUN fd, 捕获监听, 主机端口监听, 程序 pid
+    H-->>PT: TUN fd, 捕获监听, 端口代理的 socket, 主机端口监听, 程序 pid
     H->>SU: 退出
     PT->>C: 放行
     C->>C: 继承的 fd 放回原编号, exec 程序

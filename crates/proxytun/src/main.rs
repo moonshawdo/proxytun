@@ -4,6 +4,7 @@
 //! so strace and gdb keep working.
 
 mod accept;
+mod agent;
 mod app;
 mod capture;
 mod ctl;
@@ -14,6 +15,7 @@ mod nat;
 mod netcfg;
 mod netns;
 mod packet;
+mod portwatch;
 mod procfs;
 mod signals;
 mod state;
@@ -72,6 +74,10 @@ struct Cli {
     /// Do not forward the host's loopback listeners into the namespace.
     #[arg(long)]
     no_host_ports: bool,
+
+    /// Do not open the ports the program listens on on the host's loopback.
+    #[arg(long)]
+    no_program_ports: bool,
 
     /// Check this host (namespaces, TUN, sudo, proxies, host ports) and exit.
     #[arg(long)]
@@ -173,6 +179,7 @@ fn main() -> Result<()> {
         proxy: cli.proxy,
         no_sudo: cli.no_sudo,
         no_host_ports: cli.no_host_ports,
+        no_program_ports: cli.no_program_ports,
         argv: cli.argv,
     })
     // Returning the error prints it to stderr; a log file needs its own copy.

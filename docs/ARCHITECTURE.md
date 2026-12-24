@@ -19,7 +19,7 @@
 | [流程细节](architecture/flow-details.md) | 3.3–3.6 | TUN 上每个包的处理、地址改写表与条目状态、中继判定与嗅探、主机端口转发、假 DNS |
 | [模块](architecture/modules.md) | 4 | 两个 crate、各模块职责、共享状态与线程 |
 | [运行模式与 sudo 助手](architecture/privilege.md) | 5 | userns / sudo / root 三种模式、sudo 助手的流程与安全边界、安装要求 |
-| [进程、信号与生命周期](architecture/lifecycle.md) | 6 | 进程树与见证进程、信号转发、退出、被忽略的信号与 SIGPIPE、日志写入 |
+| [进程、信号与生命周期](architecture/lifecycle.md) | 6 | 进程树与见证进程、端口代理、信号转发、退出、被忽略的信号与 SIGPIPE、日志写入 |
 | [负载均衡与运维](architecture/operations.md) | 7–8 | 节点选择、握手失败分类与故障转移、健康检查、热加载、统计、日志、各类上限与耗尽时的行为 |
 
 其他文档:

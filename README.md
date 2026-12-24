@@ -46,7 +46,8 @@ proxytun(主机网络，普通用户)
 - **DNS 全接管**:UDP 与 TCP、`/etc/resolv.conf` 与硬编码的 `8.8.8.8` 都由假 DNS 应答;AAAA、HTTPS、SVCB 本地答空，避免绕过假 IP;MX/TXT 等从主机转发给上游。
 - **规则与负载均衡**:`domain-suffix` / `domain-keyword` / `domain` / `ip-cidr` / `final`,动作 `proxy` / `direct` / `block`;
   6 种均衡策略，主动健康检查，故障转移，全部不可用时断开(**不会静默直连**)。目标被代理拒绝不算代理故障。
-- **本机服务可达**:启动时把主机上监听回环地址的 TCP 端口转发进命名空间，程序照常连 `127.0.0.1:5432`。
+- **本机服务可达**:主机上监听回环地址的 TCP 端口会转发进命名空间，程序照常连 `127.0.0.1:5432`;启动之后新开的端口默认约 2 秒内自动生效。
+  反方向默认关闭：需要从主机连程序监听的端口时(登录回调、开发服务器),配置 `program_ports_forward = true`。
 - **行为与直接运行一致**:退出码(含被信号杀死)、Ctrl+C、`kill`、被忽略的信号都按程序自己的方式表现;程序自己配置的代理不会被二次代理。
 - **不留痕迹**:TUN 不持久、命名空间匿名，退出(包括崩溃、`kill -9`)后内核自动回收;主机的网卡、路由、`resolv.conf` 都不动。proxytun 意外退出时程序断网，不会绕过代理直连。
 - **运维**:`--doctor` 自检;`SIGHUP` 热加载;`SIGUSR1` 打印统计;日志分级与日志文件;`--proxy` / `PROXYTUN_PROXY` 覆盖代理地址。
@@ -122,6 +123,7 @@ systemd 停止服务时不算失败),不留 core。只要程序的进程树里�
 | `--proxy <URL>` | 覆盖配置里的全部代理:`socks5://[user:pass@]IP:端口`(`socks5h://` 同)或 `http://[user:pass@]IP:端口`,主机必须是 IP(密码里的 `@ : /` 写成 `%40 %3A %2F`)。也可用环境变量 `PROXYTUN_PROXY`。指定了其他分组的规则也走它(启动和每次热加载时 warn)。**带密码时请用环境变量或配置文件**:命令行参数任何本机用户都能用 `ps` 看到,proxytun 会给出警告 |
 | `--no-sudo` | user namespace 不可用时直接报错，不调用 sudo |
 | `--no-host-ports` | 不把主机的回环监听端口转发进命名空间 |
+| `--no-program-ports` | 不把程序监听的端口开到主机的回环(默认就不开;用来临时覆盖配置里的 `program_ports_forward = true`) |
 | `--doctor` | 自检后退出;有 FAIL 时退出码为 1 |
 | `-q, --quiet` | 只输出 error 级别的日志(等价 `--log-level error`) |
 | `-v` / `-vv` | 输出 debug / trace 级别的日志 |
@@ -143,8 +145,11 @@ sniff = true                     # 字面 IP 连接从 TLS SNI / HTTP Host 恢�
 sniff_ports = [80, 443, 8443]
 host_ports_forward = true        # 主机的回环监听转发进命名空间
 host_ports_exclude = []          # 程序要自己监听的端口
+program_ports_forward = false    # true: 程序监听的端口开到主机的 127.0.0.1(登录回调, 开发服务器)
+program_ports_exclude = []       # 上一项开启时, 不开到主机的端口
+ports_scan_interval_ms = 2000    # 检查端口开、关的间隔; 登录回调等对延迟敏感的场景可设 1000
 retries = 2                      # 代理握手失败时再换几个出口
-connect_timeout_ms = 10000       # 连代理 / 直连 / 主机端口的建连超时; 连代理超时换下一个成员, 无可换时向程序发 RST
+connect_timeout_ms = 10000       # 连代理 / 直连 / 转发端口的建连超时; 连代理超时换下一个成员, 无可换时向程序发 RST
 handshake_timeout_ms = 10000     # 与代理握手每一步的超时: SOCKS5 问候认证, 等代理回复请求 / CONNECT
 
 [[proxies]]
@@ -250,7 +255,7 @@ alice ALL=(root) NOPASSWD: /usr/local/bin/proxytun __proxytun_root_setup *
 
 ### 访问本机服务
 
-命名空间里的 `127.0.0.1` 是隔离的。proxytun **启动时**扫描一次主机上正在监听的 TCP 端口，按同样的地址开进命名空间:
+命名空间里的 `127.0.0.1` 是隔离的。proxytun 把主机上正在监听的 TCP 端口按同样的地址开进命名空间(启动时一次，之后默认每 2 秒检查一次，由 `ports_scan_interval_ms` 控制):
 
 | 主机上 | 命名空间里 |
 |---|---|
@@ -260,9 +265,25 @@ alice ALL=(root) NOPASSWD: /usr/local/bin/proxytun __proxytun_root_setup *
 | `[::]:P` | `127.0.0.1:P` 与 `[::1]:P` |
 
 - 53 端口不转发(DNS 必须由假 DNS 应答)。
-- 启动之后主机上新开的端口经 `127.0.0.1` 连不上：只监听回环的，需要时重启程序;监听在 `0.0.0.0` / `[::]` 上的
-  (Docker 用 `-p` 发布的端口就是),可以改连本机 IP,见下一节。
+- 启动之后主机上新开的端口在下一次检查后可连(默认最多约 2 秒),关闭的同样撤掉，不用重启程序。sudo 模式下例外:1024 以下的端口只有启动时已在监听的才转发(并一直保留，主机上的服务重启不受影响)。
 - 程序要在同一端口上自己监听会失败(`EADDRINUSE`),用 `host_ports_exclude` 排除，或 `--no-host-ports`。
+
+反过来，主机默认**连不到**程序监听的端口。需要时(浏览器登录回调、在主机上打开程序起的开发服务器)在配置里开启，重启程序生效:
+
+```toml
+program_ports_forward = true
+```
+
+开启后，程序(及其子进程)监听的端口在下一次检查时(默认最多约 2 秒)开到主机的回环上，主机上访问 `http://127.0.0.1:端口` 即可:
+
+- 映射规则同上表;程序监听 `0.0.0.0` 时也只开 `127.0.0.1`,不会暴露给局域网，但**本机所有用户都能连**。
+- 不想开的端口写进 `program_ports_exclude`。
+- 登录回调这类对延迟敏感的场景，可以把 `ports_scan_interval_ms` 调成 `1000`(1 秒),CPU 开销相应翻倍，但仍很低。
+- 主机上该端口已被占用时开不了，日志里 warn 一次，端口空出来约 10 秒后自动开。
+- 上游代理在主机回环上时，它的端口不会开给程序(否则代理没运行时，程序能冒充它拿到密码)。
+- 同时运行多个 proxytun 时，一个开到主机上的端口也会被转发进其他的，其中的程序再监听同一端口会得到 `EADDRINUSE`。
+
+它与 `host_ports_forward`、`host_ports_exclude` 如何配合、两边要用同一个端口时怎么配，见 [CONFIG 3.4](docs/CONFIG.md#34-主机的本地服务)。
 
 ### 访问本机 IP 与 Docker 容器
 
@@ -305,7 +326,7 @@ proxytun -c proxytun.toml ltrace -f ./prog
 | `kill -USR1 <pid>` | 打印统计：假 IP 数、地址改写表大小、连接数、流量、DNS 查询数、按原因分开的丢弃、各代理的健康与延迟 |
 | proxytun 被 `kill -9` 或崩溃 | 程序**不会被杀**,继续运行但断网(TUN 已随 proxytun 消失),不会绕过代理直连 |
 
-启动时被忽略的信号(`nohup`、脚本里的 `cmd &`、`trap '' PIPE`)在程序里保持忽略(sudo 模式下 SIGPIPE 一定如此，其他信号取决于 sudo 是否把原有处置留给命令)。`fake_ip_range`、`upstream_dns` 和主机端口转发需要重启才能改变。
+启动时被忽略的信号(`nohup`、脚本里的 `cmd &`、`trap '' PIPE`)在程序里保持忽略(sudo 模式下 SIGPIPE 一定如此，其他信号取决于 sudo 是否把原有处置留给命令)。`fake_ip_range`、`upstream_dns` 和端口转发的设置需要重启才能改变。
 信号处理的细节与边界情况见 [ARCHITECTURE 第 6 节](docs/architecture/lifecycle.md)。
 
 ### 日志
@@ -327,7 +348,7 @@ proxytun -c proxytun.toml ltrace -f ./prog
   conn{id=1 target=Domain("example.com", 443)}: closed ms=812 dial_ms=35 via=clash up=812 down=153204
   ```
 
-  `ms` 是连接存活时长,`dial_ms` 是出站建连用的时间(经代理时含连代理、握手直到代理回复已连上目标，以及换成员重试;直连时含解析域名),`via` 是用的代理节点(`direct` / `host` 表示直连 / 主机端口),
+  `ms` 是连接存活时长,`dial_ms` 是出站建连用的时间(经代理时含连代理、握手直到代理回复已连上目标，以及换成员重试;直连时含解析域名),`via` 是用的代理节点(`direct` / `host` / `program` 表示直连 / 主机端口 / 从主机连程序的端口),
   `up`、`down` 是两个方向的字节数。失败时写成 `closed: <原因>`,被规则拦下写成 `closed: blocked by a rule`。日志不记录是哪个进程发起的连接。
 - **写 stderr 从不阻塞也不报错**:读端停住(Ctrl+S、没人读的管道)时写不下的日志行直接丢弃，读端关掉(`2>&1 | head`、终端断开)时日志丢失，
   proxytun 和程序照常运行。要完整的日志请用 `--log-file`。
@@ -339,7 +360,7 @@ proxytun -c proxytun.toml ltrace -f ./prog
 程序环境变量里的 `http_proxy` / `https_proxy` / `all_proxy` 指向的代理会被直连，不会被二次代理:写的是 `IP:端口` 时连它直连，
 写的是主机名时连"主机名:端口"按 `direct` 处理;不写端口时,`http://` 或不带 scheme 的 80 和 1080 都算(curl、git 用 1080,pip、Go、wget、npm、apt 用 80),`https://` 为 443,`socks5://` 等为 1080。
 程序直接连 `[[proxies]]` 里的某个代理(`curl -x`)时同样直连(`direct_to_proxies`,默认开)。代理在主机回环上
-(如 `http_proxy=http://127.0.0.1:7890`)时，只要启动时在监听，就经主机端口转发自然可用。proxytun 不改写、不删除这些环境变量。
+(如 `http_proxy=http://127.0.0.1:7890`)时，只要在监听，就经主机端口转发自然可用。proxytun 不改写、不删除这些环境变量。
 
 ### 在 CentOS 7 上使用
 
@@ -422,10 +443,10 @@ cargo test --release --test bench -- --ignored --nocapture --test-threads=1   # 
 - 程序看到的 `resolv.conf` 去掉了 `options ndots:N`(其余照留)。
 - 代理协议只支持 SOCKS5(无认证 / 用户名密码，仅 `CONNECT`)和 HTTP `CONNECT`(Basic 认证)。不支持 SOCKS4、到代理的 TLS、代理链。
   代理地址必须是 IP。SOCKS5 域名最长 255 字节。
-- 主机端口转发只转发 TCP,且只转发启动时已在监听的端口。
+- 主机与程序之间的端口转发只转发 TCP;启动后新开的端口最多等一个检查间隔(`ports_scan_interval_ms`,默认 2 秒)后生效;sudo 模式下启动后新开的 1024 以下主机端口不转发。
 
 **功能**
-- 热加载(`SIGHUP`)不改变 `fake_ip_range`、`upstream_dns` 和主机端口转发。
+- 热加载(`SIGHUP`)不改变 `fake_ip_range`、`upstream_dns` 和端口转发的设置(开关、排除列表、检查间隔)。
 - fake-ip 映射不落盘，重启后失效。
 - 地址改写表最多约 103 万条(含关闭后保留 75 秒的),即持续每秒约 1.38 万条新连接;同时中继的连接最多 8192 条(fd 上限低时更少)。
   超出时新连接立即收到 RST,不会卡住重试。
@@ -463,10 +484,11 @@ CHANGELOG.md           各版本的改动(英文),即 Release 的发布说明
 | 吞吐上不去 | `kill -USR1` 的速率行;`top -H -p <pid>` 里名为 `tun` 的线程接近 100% 时，是到了 proxytun 本身的上限(约 1 GB/s),否则瓶颈在代理 |
 | 域名解析不了 / 很慢 | `-v` 的 `dns:` 行;统计里的 `dns_forward_failed`(上游第一次不应答时会 warn);检查 `upstream_dns` |
 | 代理端看到的是 IP 而不是域名 | 程序没有经过假 DNS(DoH、硬编码 IP、经 nscd / systemd-resolved 解析):端口在 `sniff_ports` 里吗?地址是内网地址或有 `ip-cidr` 规则吗(这两种不嗅探)? |
-| 程序连不上本机的 `127.0.0.1:P` | 服务是不是在 proxytun 启动之后才开的(是的话重启，或改连本机 IP,见[访问本机 IP 与 Docker 容器](#访问本机-ip-与-docker-容器))?端口是否在 `host_ports_exclude` 里、是否用了 `--no-host-ports`?启动日志列出了转发的端口 |
+| 程序连不上本机的 `127.0.0.1:P` | 服务刚启动的话等两秒(`ports_scan_interval_ms`)。端口是否在 `host_ports_exclude` 里、是否用了 `--no-host-ports`?日志里 `host port reachable inside` / `host ports reachable inside` 列出了转发的端口 |
+| 主机上连不上程序监听的端口 | 日志里有没有 `the program's port … cannot be opened on the host`(主机上该端口已被占用)?是否配置了 `program_ports_forward = true`(默认关闭)?端口是否在 `program_ports_exclude` 里、是否用了 `--no-program-ports`?只开在回环地址上，本机 IP 连不上 |
 | 连本机 IP、容器 IP 等很久后空回复(curl 报 `Empty reply from server`) | 日志里该连接是 `decision=Proxy`:地址被送去了代理，代理到不了。把网段写进 `localnet`,见[访问本机 IP 与 Docker 容器](#访问本机-ip-与-docker-容器) |
 | 程序在命名空间里监听报 `EADDRINUSE` | 主机上同一端口有服务，被转发进来了:`host_ports_exclude` 排除它 |
-| 连接卡住 | 统计里的丢弃计数:`dropped_no_flow`(找不到连接的 TCP 包)、`dropped_table_full`(地址改写表满)、`relays_refused`(同时中继的连接已达上限，启动时 warn 写明上限;CentOS 7 默认 fd 上限 4096 约 1870 条)、`dropped_dns_busy`(同时处理的 DNS 查询已达 1024 个)、`dropped_unparsed`(IPv6、分片)、`dropped_other_proto`(ICMP 等) |
+| 连接卡住 | 统计里的丢弃计数:`dropped_no_flow`(找不到连接的 TCP 包)、`dropped_table_full`(地址改写表满)、`relays_refused`(同时中继的连接已达上限，启动时 warn 写明上限;CentOS 7 默认 fd 上限 4096 约 1840 条，启动时转发的主机端口越多越少)、`dropped_dns_busy`(同时处理的 DNS 查询已达 1024 个)、`dropped_unparsed`(IPv6、分片)、`dropped_other_proto`(ICMP 等) |
 
 ## 许可证
 

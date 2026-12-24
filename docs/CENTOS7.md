@@ -96,7 +96,7 @@ pstree -pu $(pgrep -f 'proxytun --proxy' | head -1)
 ps -o user,pid,ppid,pgid,sid,cmd --ppid $(pgrep -f 'proxytun --proxy' | head -1)
 ```
 
-预期:进程树里只有你的用户(sudo 和特权助手已经退出);`sleep` 的父进程是 proxytun,进程组(PGID)与 proxytun 相同。
+预期:进程树里只有你的用户(sudo 和特权助手已经退出);`sleep` 的父进程是 proxytun,进程组(PGID)与 proxytun 相同;另有一个自成会话的 `port-agent`(端口代理),属正常。
 
 ## 6. 调试工具
 

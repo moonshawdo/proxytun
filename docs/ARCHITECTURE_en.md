@@ -19,7 +19,7 @@ The body is split by section into the pages below; each page starts with the sam
 | [Flow details](architecture/flow-details_en.md) | 3.3–3.6 | Handling of each packet on the TUN, the NAT table and entry states, relay decisions and sniffing, host port forwarding, fake DNS |
 | [Modules](architecture/modules_en.md) | 4 | The two crates, what each module is responsible for, shared state and threads |
 | [Run modes and the sudo helper](architecture/privilege_en.md) | 5 | The three modes userns / sudo / root, the sudo helper's flow and security boundary, installation requirements |
-| [Processes, signals and lifecycle](architecture/lifecycle_en.md) | 6 | The process tree and the witness process, signal forwarding, exit, ignored signals and SIGPIPE, writing logs |
+| [Processes, signals and lifecycle](architecture/lifecycle_en.md) | 6 | The process tree, the witness process and the port agent, signal forwarding, exit, ignored signals and SIGPIPE, writing logs |
 | [Load balancing and operations](architecture/operations_en.md) | 7–8 | Node selection, handshake failure classes and failover, health checks, hot reload, stats, logs, the various limits and behavior when they are exhausted |
 
 Other documents:

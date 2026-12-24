@@ -34,6 +34,9 @@
 | `sniff_timeout_ms` | 整数(毫秒) | `300` | 1 ~ 10000 | 热加载 |
 | `host_ports_forward` | 布尔 | `true` | | 重启 |
 | `host_ports_exclude` | 端口数组 | `[]` | 0 ~ 65535 | 重启 |
+| `program_ports_forward` | 布尔 | `false` | | 重启 |
+| `program_ports_exclude` | 端口数组 | `[]` | 0 ~ 65535 | 重启 |
+| `ports_scan_interval_ms` | 整数(毫秒) | `2000` | 100 ~ 60000 | 重启 |
 | `retries` | 整数 | `2` | ≥ 0 | 热加载 |
 | `connect_timeout_ms` | 整数(毫秒) | `10000` | 100 ~ 60000 | 热加载 |
 | `handshake_timeout_ms` | 整数(毫秒) | `10000` | 100 ~ 60000 | 热加载 |
@@ -73,12 +76,12 @@
 
 | 热加载生效 | 需要重启 |
 |---|---|
-| `[[rules]]`、`localnet`、`direct_to_proxies`、`[[proxies]]` / `[proxy]`、`[[groups]]`、`retries`、`connect_timeout_ms`、`handshake_timeout_ms`、`sniff*` 全部、`[health]` 全部 | `fake_ip_range`、`upstream_dns`、`host_ports_forward`、`host_ports_exclude` |
+| `[[rules]]`、`localnet`、`direct_to_proxies`、`[[proxies]]` / `[proxy]`、`[[groups]]`、`retries`、`connect_timeout_ms`、`handshake_timeout_ms`、`sniff*` 全部、`[health]` 全部 | `fake_ip_range`、`upstream_dns`、`host_ports_forward`、`host_ports_exclude`、`program_ports_forward`、`program_ports_exclude`、`ports_scan_interval_ms` |
 
 - 已经建立的连接不受影响，之后的新连接使用新配置。
 - 重载后各代理的健康状态和统计从头开始(全部视为健康),健康检查按新的 `[health]` 立即重新开始。
 - 启动时给的 `--proxy` / `PROXYTUN_PROXY` 在重载后依然覆盖配置里的代理。
-- 主机端口转发的监听 socket 在建命名空间时一次性建好，重载不改变。
+- 端口转发的设置(`host_ports_*`、`program_ports_*`、`ports_scan_interval_ms`)重载不改变;新开、关闭的端口本来就自动跟上，不需要重载。
 
 ## 3. 顶层键
 
@@ -183,19 +186,82 @@ systemd-resolved 的 unix socket 解析),proxytun 先看一眼程序发出的第
 
 ### 3.4 主机的本地服务
 
-命名空间里的 `127.0.0.1` 是命名空间自己的回环，与主机隔离。proxytun 启动时扫描一次主机上监听回环或通配地址(`0.0.0.0`、`[::]`)的 TCP 端口，开进命名空间的回环地址，
+命名空间里的 `127.0.0.1` 是命名空间自己的回环，与主机隔离。proxytun 启动时扫描、之后定期(`ports_scan_interval_ms`,默认 2 秒)检查主机上监听回环或通配地址(`0.0.0.0`、`[::]`)的 TCP 端口，开进命名空间的回环地址，
 程序连这些地址时转发到主机(映射表见 [README](../README.md#访问本机服务))。
 
 #### `host_ports_forward`
 
 - 类型：布尔;默认 `true`;修改需重启。命令行 `--no-host-ports` 等价于 `false`。
-- 一次最多 250 个地址(`[::]:P` 对应两个),超出的在 warn 里列出;53 端口不转发(DNS 必须由假 DNS 应答);不区分监听者属主。
-- 启动之后主机上新开的端口看不到，需要时重启。
+- 一次最多 250 个地址(`[::]:P` 对应两个),超出的不转发(启动时在 warn 里全部列出，之后只 warn 一次，写出第一个);53 端口不转发(DNS 必须由假 DNS 应答);不区分监听者属主。
+- 启动之后定期检查，新开的自动转发，关闭的自动撤掉(已建立的连接不受影响)。sudo 模式下，启动后新开的 1024 以下端口不转发(warn 一次),启动时已转发的一直保留。
+- 程序自己已在监听的端口不转发，程序的优先;程序关闭监听约 10 秒后才转发进来，所以程序重启自己的服务不会丢端口。
 
 #### `host_ports_exclude`
 
 - 类型：端口号数组;默认 `[]`;修改需重启。
 - 不转发的端口。程序自己要在命名空间里监听同号端口时用，否则它会得到 `EADDRINUSE`。
+
+#### `program_ports_forward`
+
+- 类型：布尔;默认 `false`;修改需重启。命令行 `--no-program-ports` 等价于 `false`,覆盖配置里的 `true`。
+- `true`:程序(及其子进程)监听回环或通配地址的 TCP 端口，在下一次检查时开到主机的同号端口上，程序关闭后撤掉。映射规则与上面相同。
+- **什么时候开启**:主机要连程序时，如命令行工具的浏览器登录回调(`http://localhost:端口/callback`)、在主机浏览器里打开程序起的开发服务器。程序只是往外连时不需要。
+- 限制:
+  - 只开回环地址(`127.x.x.x`、`[::1]`),局域网连不到;但主机上的**所有用户**都能连，包括程序的调试端口。只想开其中一部分时用 `program_ports_exclude`。
+  - 只转发 TCP,不含 53 端口;一次最多 250 个地址。
+  - 主机上端口已被占用时开不了(warn 一次),空出来约 10 秒后自动开(给主机上的服务留出重启的时间)。按端口号判断：主机只在 IPv4 或 IPv6 回环之一上占用时，另一个也不开。
+  - 上游代理(`[[proxies]]`、`--proxy`、`PROXYTUN_PROXY`)在主机回环上时，它的端口永不开给程序，否则代理没运行时程序能冒充它、拿到代理密码;
+    热加载时新代理的端口已被程序占着，则拒绝这次加载，沿用旧配置。
+  - proxytun 以普通用户运行时，1024 以下的端口通常也开不了。
+  - 开着期间占用主机的端口，主机上的其他服务不能再监听它。
+  - 端口的每次开、关都有一行 info 日志，频繁开临时端口的程序日志会多。
+
+#### `program_ports_exclude`
+
+- 类型：端口号数组;默认 `[]`;修改需重启。
+- 不开到主机上的端口。只在 `program_ports_forward = true` 时有作用。
+
+#### `ports_scan_interval_ms`
+
+- 类型：整数，毫秒;默认 `2000`;范围 100 ~ 60000;修改需重启。两个方向共用;两个方向都关闭时不检查。
+- 隔多久检查一次新开、关闭的端口。新端口最多等这么久才能连，关闭的端口最多这么久后撤掉。
+- **什么时候调小**:对延迟敏感的场景，如登录回调(浏览器可能在端口开到主机之前就跳转回来，得到"拒绝连接"),设为 `1000`。
+- CPU 开销与间隔成反比。i5-8265U 上实测，占单核的比例:
+
+  | | 2000 | 1000 |
+  |---|---|---|
+  | 默认配置，主机空闲 | 0.15% | 0.28% |
+  | 两个方向都开，主机空闲 | 0.29% | 0.53% |
+  | 两个方向都开，主机上 200 个监听、5000 条连接 | 0.60% | 1.12% |
+
+#### 方向与排除列表的关系
+
+两个方向各有一个开关和一个排除列表，互相独立，可以只开一个:
+
+| 方向 | 开关 | 排除列表 | 作用 |
+|---|---|---|---|
+| 主机 → 命名空间 | `host_ports_forward`(默认开) | `host_ports_exclude` | 程序能连主机的服务 |
+| 命名空间 → 主机 | `program_ports_forward`(默认关) | `program_ports_exclude` | 主机能连程序的服务 |
+
+排除列表只管自己的方向，但同一个端口号两边都要用时会互相影响。主机上已有服务监听端口 P,程序也要监听 P:
+
+| `host_ports_exclude` | 程序监听 P | 程序连 `127.0.0.1:P` | 主机连 `127.0.0.1:P` |
+|---|---|---|---|
+| 不含 P | 失败，`EADDRINUSE`(P 已被转发进来占用) | 主机的服务 | 主机的服务 |
+| 含 P | 成功 | 程序自己的 | 主机的服务 |
+
+- 第二种情况下，即使 `program_ports_forward = true`,程序的 P 也开不到主机上(主机的服务占着，warn 一次)。要从主机连程序，让程序换一个端口;不想看到 warn,把 P 也写进 `program_ports_exclude`。
+- 主机上没有服务用 P 时不需要写 `host_ports_exclude`:proxytun 自己在两边开的监听会被排除，不会来回转发。
+- 同时运行多个 proxytun:其中一个以 `program_ports_forward = true` 开到主机上的端口，对其他的来说就是主机端口，会被转发进去，那里的程序再监听同一端口会得到 `EADDRINUSE`。
+  要各用各的，在其他实例的 `host_ports_exclude` 里写上该端口。
+
+示例：主机能打开程序在 3000 端口的开发服务器，调试端口 9229 不开出去;主机和程序各有自己的 8080:
+
+```toml
+program_ports_forward = true
+program_ports_exclude = [9229, 8080]
+host_ports_exclude = [8080]
+```
 
 ### 3.5 重试
 
@@ -228,7 +294,7 @@ systemd-resolved 的 unix socket 解析),proxytun 先看一眼程序发出的第
 #### `connect_timeout_ms`
 
 - 类型：整数，毫秒;默认 `10000`;范围 100 ~ 60000;可热加载(之后新建的连接生效)。
-- proxytun 向外建立 TCP 连接最多等多久，三种都算：连代理、直连(`direct` 规则、`localnet`、`direct_to_proxies`)、连主机端口转发的本机服务。
+- proxytun 向外建立 TCP 连接最多等多久，四种都算：连代理、直连(`direct` 规则、`localnet`、`direct_to_proxies`)、连主机端口转发的本机服务、从主机连程序的端口(`program_ports_forward`)。
 - 超时后向程序发 RST,程序马上得到连接被重置，而不是挂着：只靠内核自己重试 SYN 要约 2 分钟，这期间一直占着一个中继名额
   (主机上的服务卡住、accept 队列满时就是这样)。
 - 连代理超时算代理的问题：计入健康(连续失败 `[health] fail_threshold` 次标为 DOWN),并按 `retries` 换组内其他成员。
@@ -267,7 +333,7 @@ timeout_ms = 10000
 - 被标为 DOWN 的代理不再被选中，所以要等健康探测成功才会恢复为健康(标 DOWN 之前已发起的连接后来成功或得到代理作答时也会恢复)。
 - 组内成员全部 DOWN 时，走这个组的连接直接失败(`no healthy proxy available`),不会直连。
 - 本机资源不足(打开文件数、内存、临时端口用尽)时探测跳过，不计为失败。
-- 日志：健康探测把代理标为 DOWN 时记 warn(`proxy marked DOWN`),由真实连接的失败标为 DOWN 时只有那次的 `dial failed` warn;恢复记 info,单次探测失败记 debug。`kill -USR1 <proxytun pid>` 打印各代理的状态和计数。
+- 日志：健康探测把代理标为 DOWN 时记 warn(`proxy marked DOWN`),由真实连接的失败标为 DOWN 时只有那次的 `dial failed` warn;由健康探测恢复时记 info,单次探测失败记 debug。`kill -USR1 <proxytun pid>` 打印各代理的状态和计数。
 
 ## 5. `[[proxies]]` 上游代理
 
@@ -400,7 +466,7 @@ group  = "sticky"     # 可选，默认 "default"
 - 有覆盖时，配置文件先解析、覆盖之后再校验，所以配置文件可以不存在，也可以只写规则不写代理。
 - 覆盖替换全部代理，原先指定了其他分组(`group = "hk"`)的规则也改走这个代理，启动和每次热加载时各 warn 一次。
 - 日志级别和日志文件只能在命令行设置(`-q`、`-v`、`--log-level`、`--log-file`、`PROXYTUN_LOG`),不在配置文件里，见 README"日志"一节。
-  `--no-sudo` 同样只有命令行选项;`--no-host-ports` 在配置文件里对应 `host_ports_forward = false`。
+  `--no-sudo` 同样只有命令行选项;`--no-host-ports`、`--no-program-ports` 在配置文件里对应 `host_ports_forward = false`、`program_ports_forward = false`。
 
 ## 9. 配置示例
 
@@ -533,7 +599,7 @@ addr = "127.0.0.1:7890"
 | ``no group named 'default' (rules without `group` use it)`` | 写了 `[[groups]]` 但没有 `default` 组 |
 | `health.interval_secs must be between 1 and 3600` 等 | `[health]` 的值超出范围 |
 | `sniff_timeout_ms must be between 1 and 10000` | 同上 |
-| `connect_timeout_ms must be between 100 and 60000` / `handshake_timeout_ms must be between 100 and 60000` | 同上 |
+| `connect_timeout_ms must be between 100 and 60000` / `handshake_timeout_ms must be between 100 and 60000` / `ports_scan_interval_ms must be between 100 and 60000` | 同上 |
 | `bad fake_ip_range …` / `fake_ip_range prefix must be between /8 and /22 …` | 不是 IPv4 CIDR,或前缀长度超出范围(比 /22 更窄的段要放宽) |
 | `bad upstream_dns …` | 不是 `IP:端口` |
 | `bad localnet entry …` | 不是合法的 CIDR |

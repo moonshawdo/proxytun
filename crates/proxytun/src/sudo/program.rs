@@ -244,6 +244,7 @@ pub(super) fn become_program(
     who: &Identity,
     limits: &[libc::rlimit],
     detach: Option<OwnedFd>,
+    agent: (OwnedFd, OwnedFd),
     ctl: &OwnedFd,
     to_parent: OwnedFd,
 ) -> String {
@@ -279,6 +280,11 @@ pub(super) fn become_program(
     if let Err(e) = drop_to_user(who) {
         return fail(e);
     }
+    // The port agent, as the user, before anything of the client's is here
+    // for it to inherit. Its other end is the helper's to hand over.
+    let (ours, agents) = agent;
+    drop(ours);
+    crate::agent::start(agents);
     // The user from here on, for good. Only now are the request and its fds
     // taken off the socket: closing an fd of theirs may block, and must never
     // block root.

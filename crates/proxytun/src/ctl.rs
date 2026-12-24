@@ -2,7 +2,7 @@
 //! setup process; in sudo mode the root helper and the program side it
 //! forks): one SOCK_SEQPACKET socket. The builder answers with one message,
 //! `OK fwd=<host ports bound> [report]` with the TUN device, the capture
-//! listener and the host-port listeners attached (SCM_RIGHTS), or
+//! listener, the port agent's socket and the host-port listeners attached (SCM_RIGHTS), or
 //! `ERR [userns ]<why>`; the program then waits on the same socket for
 //! proxytun's one-byte go-ahead. In sudo mode proxytun's request goes the
 //! other way on it first.
@@ -37,6 +37,8 @@ pub struct Handover {
     pub tun: OwnedFd,
     /// Where captured TCP is rewritten to.
     pub listener: TcpListener,
+    /// Our end of the port agent's socket (agent.rs).
+    pub agent: OwnedFd,
     /// Host ports bound inside, each with its listener (a bind that failed,
     /// e.g. [::1] without IPv6, is simply missing).
     pub forwards: Vec<(SocketAddr, TcpListener)>,
@@ -122,7 +124,7 @@ pub fn recv_setup(ctl: &OwnedFd, within: Duration) -> Result<Handover> {
     let (n, fds) = recv_with_fds(ctl, &mut buf).context("waiting for the namespace setup")?;
     let reply = String::from_utf8_lossy(&buf[..n]).into_owned();
     // `OK fwd=<host ports bound> [report]`, with the TUN device, the capture
-    // listener and one listener per host port attached, in that order (see
+    // listener, the agent's socket and one listener per host port attached, in that order (see
     // `send_ok`): an answer whose fds do not add up is not taken.
     let ok = reply.strip_prefix("OK ").and_then(|rest| {
         let mut forwards = None;
@@ -134,17 +136,19 @@ pub fn recv_setup(ctl: &OwnedFd, within: Duration) -> Result<Handover> {
             }
         }
         let forwards = forwards?;
-        (fds.len() == 2 + forwards.len()).then_some((forwards, report.join(" ")))
+        (fds.len() == 3 + forwards.len()).then_some((forwards, report.join(" ")))
     });
     match ok {
         Some((forwards, report)) => {
             let mut fds = fds.into_iter();
             let tun = fds.next().expect("counted");
             let listener = TcpListener::from(fds.next().expect("counted"));
+            let agent = fds.next().expect("counted");
             let forwards = forwards.into_iter().zip(fds.map(TcpListener::from)).collect();
             Ok(Handover {
                 tun,
                 listener,
+                agent,
                 forwards,
                 report,
             })
@@ -175,17 +179,18 @@ pub fn send_error(ctl: &OwnedFd, e: &SetupError) {
     let _ = send_with_fds(ctl, msg.as_bytes(), &[]);
 }
 
-/// Hand the namespace over on `ctl`, with `report` appended for the reader.
-pub fn send_ok(ctl: &OwnedFd, ns: &Namespace, report: &str) -> Result<()> {
+/// Hand the namespace over on `ctl`, with `agent`, proxytun's end of the port
+/// agent's socket, and with `report` appended for the reader.
+pub fn send_ok(ctl: &OwnedFd, ns: &Namespace, agent: &OwnedFd, report: &str) -> Result<()> {
     let bound: Vec<SocketAddr> = ns.forwards.iter().map(|(a, _)| *a).collect();
     let mut msg = format!("OK fwd={}", join_list(&bound));
     if !report.is_empty() {
         msg.push(' ');
         msg.push_str(report);
     }
-    // In the order `recv_setup` pairs them up: TUN, listener, then the host
-    // ports' listeners in `fwd=` order.
-    let mut fds = vec![ns.tun.as_raw_fd(), ns.listener.as_raw_fd()];
+    // In the order `recv_setup` pairs them up: TUN, listener, agent, then the
+    // host ports' listeners in `fwd=` order.
+    let mut fds = vec![ns.tun.as_raw_fd(), ns.listener.as_raw_fd(), agent.as_raw_fd()];
     fds.extend(ns.forwards.iter().map(|(_, l)| l.as_raw_fd()));
     send_with_fds(ctl, msg.as_bytes(), &fds).context("handing the namespace over")
 }
@@ -230,7 +235,7 @@ mod tests {
         let pair = || socketpair(AddressFamily::Unix, SockType::SeqPacket, None, SockFlag::SOCK_CLOEXEC).unwrap();
         let (ours, theirs) = pair();
         let (a, _b) = pair();
-        // One fd where the TUN device and the listener make two.
+        // One fd where the TUN device, the listener and the agent's socket make three.
         send_with_fds(&theirs, b"OK fwd=-", &[a.as_raw_fd()]).unwrap();
         let e = recv_setup(&ours, SETUP_TIMEOUT).err().expect("refused").to_string();
         assert!(e.contains("answered wrongly") && e.ends_with("fds attached: 1"), "{e}");

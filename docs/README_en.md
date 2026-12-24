@@ -46,7 +46,8 @@ How it works (with a primer, flow diagrams and a description of each module): [d
 - **All DNS taken over**: UDP and TCP, `/etc/resolv.conf` and a hard-coded `8.8.8.8` are all answered by the fake DNS; AAAA, HTTPS and SVCB get an empty local answer so they cannot bypass the fake IP; MX/TXT and the like are forwarded from the host to the upstream.
 - **Rules and load balancing**: `domain-suffix` / `domain-keyword` / `domain` / `ip-cidr` / `final`, actions `proxy` / `direct` / `block`;
   6 balancing strategies, active health checks, failover, disconnect when none is available (**never a silent direct connection**). A target refused by the proxy does not count as a proxy failure.
-- **Local services reachable**: at startup, TCP ports listening on the host's loopback addresses are forwarded into the namespace, and the program connects to `127.0.0.1:5432` as usual.
+- **Local services reachable**: TCP ports listening on the host's loopback are forwarded into the namespace, and the program connects to `127.0.0.1:5432` as usual; ports opened after startup take effect within about 2 seconds by default.
+  The other direction is off by default: for the host to reach ports the program listens on (login callbacks, dev servers), set `program_ports_forward = true`.
 - **Behaves as if run directly**: exit status (including death by signal), Ctrl+C, `kill` and ignored signals all behave the program's own way; a proxy the program configures itself is not proxied a second time.
 - **Leaves no trace**: the TUN is not persistent and the namespaces are anonymous; the kernel reclaims them on exit (including a crash or `kill -9`). The host's interfaces, routes and `resolv.conf` are untouched. If proxytun exits unexpectedly, the program loses the network; it does not bypass the proxy and connect directly.
 - **Operations**: `--doctor` self-check; `SIGHUP` hot reload; `SIGUSR1` prints stats; log levels and a log file; `--proxy` / `PROXYTUN_PROXY` override the proxy address.
@@ -122,6 +123,7 @@ and systemd does not count stopping the service as a failure), without leaving a
 | `--proxy <URL>` | Overrides all proxies in the config: `socks5://[user:pass@]IP:port` (`socks5h://` is the same) or `http://[user:pass@]IP:port`; the host must be an IP (write `@ : /` in the password as `%40 %3A %2F`). The environment variable `PROXYTUN_PROXY` works too. Rules that name another group use it as well (warned at startup and on every hot reload). **With a password, use the environment variable or the config file**: any local user can see command-line arguments with `ps`, and proxytun warns about it |
 | `--no-sudo` | Fail when user namespaces are unavailable, instead of calling sudo |
 | `--no-host-ports` | Do not forward the host's loopback listening ports into the namespace |
+| `--no-program-ports` | Do not open the ports the program listens on on the host's loopback (the default; overrides `program_ports_forward = true` in the config for one run) |
 | `--doctor` | Run the self-check and exit; exit status 1 if there is a FAIL |
 | `-q, --quiet` | Log only at error level (same as `--log-level error`) |
 | `-v` / `-vv` | Log at debug / trace level |
@@ -143,8 +145,11 @@ sniff = true                     # recover the domain of literal-IP connections 
 sniff_ports = [80, 443, 8443]
 host_ports_forward = true        # forward the host's loopback listeners into the namespace
 host_ports_exclude = []          # ports the program will listen on itself
+program_ports_forward = false    # true: open the program's listening ports on the host's 127.0.0.1 (login callbacks, dev servers)
+program_ports_exclude = []       # with the above on, ports not to open on the host
+ports_scan_interval_ms = 2000    # how often to check for ports opened or closed; 1000 suits login callbacks and the like
 retries = 2                      # how many more exits to try when a proxy handshake fails
-connect_timeout_ms = 10000       # connect timeout to a proxy / direct / host port; on a proxy timeout try the next member, with none left send RST to the program
+connect_timeout_ms = 10000       # connect timeout to a proxy / direct / forwarded port; on a proxy timeout try the next member, with none left send RST to the program
 handshake_timeout_ms = 10000     # timeout of each step of the proxy handshake: SOCKS5 greeting and auth, waiting for the proxy's reply to the request / CONNECT
 
 [[proxies]]
@@ -250,7 +255,7 @@ alice ALL=(root) NOPASSWD: /usr/local/bin/proxytun __proxytun_root_setup *
 
 ### Reaching local services
 
-`127.0.0.1` inside the namespace is isolated. **At startup** proxytun scans the TCP ports listening on the host once, and opens them in the namespace at the same addresses:
+`127.0.0.1` inside the namespace is isolated. proxytun opens the TCP ports listening on the host in the namespace at the same addresses (once at startup, then checking every 2 seconds by default, see `ports_scan_interval_ms`):
 
 | On the host | In the namespace |
 |---|---|
@@ -260,9 +265,25 @@ alice ALL=(root) NOPASSWD: /usr/local/bin/proxytun __proxytun_root_setup *
 | `[::]:P` | `127.0.0.1:P` and `[::1]:P` |
 
 - Port 53 is not forwarded (DNS must be answered by the fake DNS).
-- Ports opened on the host after startup cannot be reached through `127.0.0.1`: for loopback-only ones, restart the program when needed; those listening on `0.0.0.0` / `[::]`
-  (as ports published by Docker with `-p` do) can be reached through the host's IP instead, see the next section.
+- Ports opened on the host after startup can be reached after the next check (about 2 seconds at most by default), and closed ones go away likewise; no restart needed. The exception is sudo mode: ports below 1024 are forwarded only if they were listening at startup (and then stay, unaffected by a restart of the host's service).
 - If the program wants to listen on the same port itself, that fails (`EADDRINUSE`); exclude the port with `host_ports_exclude`, or use `--no-host-ports`.
+
+The other way round, the host **cannot** reach ports the program listens on by default. When it should (a browser login's callback, a dev server run by the program), turn it on in the config and restart the program:
+
+```toml
+program_ports_forward = true
+```
+
+Ports the program (or a child of it) listens on are then opened on the host's loopback at the next check (about 2 seconds at most by default), and the host reaches them at `http://127.0.0.1:port`:
+
+- The mapping is the table above; a program listening on `0.0.0.0` still gets only `127.0.0.1`, never exposed to the LAN, but **every user of the host can connect**.
+- List ports you do not want opened in `program_ports_exclude`.
+- Where the delay matters, such as a login callback, set `ports_scan_interval_ms` to `1000` (1 second); the CPU cost doubles, but stays low.
+- A port already taken on the host cannot be opened: one warn in the log, and it is opened once it has been free for about 10 seconds.
+- The port of an upstream proxy on the host's loopback is never opened for the program (else the program could pose as the proxy while that is down, and get its password).
+- With several proxytun running, a port one of them opens on the host is forwarded into the others too; a program there listening on the same port gets `EADDRINUSE`.
+
+How it works together with `host_ports_forward` and `host_ports_exclude`, and what to set for the same port on both sides: [CONFIG 3.4](CONFIG_en.md#34-the-hosts-local-services).
 
 ### Reaching the host's IP and Docker containers
 
@@ -305,7 +326,7 @@ proxytun -c proxytun.toml ltrace -f ./prog
 | `kill -USR1 <pid>` | Prints stats: number of fake IPs, NAT table size, connections, traffic, DNS queries, drops by reason, each proxy's health and latency |
 | proxytun is `kill -9`'d or crashes | The program **is not killed**; it keeps running but without network (the TUN is gone with proxytun), and does not bypass the proxy to connect directly |
 
-Signals ignored at startup (`nohup`, `cmd &` in a script, `trap '' PIPE`) stay ignored in the program (in sudo mode this always holds for SIGPIPE; for other signals it depends on whether sudo leaves the original disposition to the command). Changing `fake_ip_range`, `upstream_dns` or host port forwarding needs a restart.
+Signals ignored at startup (`nohup`, `cmd &` in a script, `trap '' PIPE`) stay ignored in the program (in sudo mode this always holds for SIGPIPE; for other signals it depends on whether sudo leaves the original disposition to the command). Changing `fake_ip_range`, `upstream_dns` or the port forwarding settings needs a restart.
 Details and edge cases of signal handling: [ARCHITECTURE section 6](architecture/lifecycle_en.md).
 
 ### Logging
@@ -327,7 +348,7 @@ Details and edge cases of signal handling: [ARCHITECTURE section 6](architecture
   conn{id=1 target=Domain("example.com", 443)}: closed ms=812 dial_ms=35 via=clash up=812 down=153204
   ```
 
-  `ms` is the connection's lifetime; `dial_ms` the time spent establishing the outbound connection (through a proxy: connecting to the proxy, the handshake up to the proxy's reply that the target is connected, and retries on other members; direct: including resolving the domain); `via` the proxy node used (`direct` / `host` mean direct / host port);
+  `ms` is the connection's lifetime; `dial_ms` the time spent establishing the outbound connection (through a proxy: connecting to the proxy, the handshake up to the proxy's reply that the target is connected, and retries on other members; direct: including resolving the domain); `via` the proxy node used (`direct` / `host` / `program` mean direct / host port / from the host to the program's port);
   `up` and `down` the bytes in each direction. A failure is written as `closed: <reason>`, a connection stopped by a rule as `closed: blocked by a rule`. The log does not record which process started the connection.
 - **Writing to stderr never blocks and never fails**: when the reader stalls (Ctrl+S, a pipe nobody reads), log lines that do not fit are dropped; when the reader closes (`2>&1 | head`, terminal disconnected), logs are lost;
   proxytun and the program keep running. For complete logs use `--log-file`.
@@ -339,7 +360,7 @@ Details and edge cases of signal handling: [ARCHITECTURE section 6](architecture
 The proxy that `http_proxy` / `https_proxy` / `all_proxy` in the program's environment point to is connected to directly, not proxied a second time: for `IP:port`, connections to it go direct;
 for a host name, connections to "hostname:port" are handled as `direct`. Without a port, `http://` or no scheme covers both 80 and 1080 (curl and git use 1080; pip, Go, wget, npm and apt use 80), `https://` means 443, `socks5://` and the like 1080.
 When the program connects straight to one of the proxies in `[[proxies]]` (`curl -x`), that goes direct too (`direct_to_proxies`, on by default). A proxy on the host's loopback
-(e.g. `http_proxy=http://127.0.0.1:7890`) works through host port forwarding as long as it was listening at startup. proxytun does not rewrite or remove these environment variables.
+(e.g. `http_proxy=http://127.0.0.1:7890`) works through host port forwarding as long as it is listening. proxytun does not rewrite or remove these environment variables.
 
 ### Using it on CentOS 7
 
@@ -422,10 +443,10 @@ Releases are published by hand on GitHub; the steps are in [.github/workflows/re
 - The `resolv.conf` the program sees has `options ndots:N` removed (everything else is kept).
 - Proxy protocols: only SOCKS5 (no auth / username and password, `CONNECT` only) and HTTP `CONNECT` (Basic auth). No SOCKS4, no TLS to the proxy, no proxy chains.
   The proxy address must be an IP. SOCKS5 domain names are at most 255 bytes.
-- Host port forwarding forwards only TCP, and only ports already listening at startup.
+- Port forwarding between the host and the program is TCP only; ports opened after startup take up to one check interval (`ports_scan_interval_ms`, 2 seconds by default); in sudo mode host ports below 1024 opened after startup are not forwarded.
 
 **Features**
-- Hot reload (`SIGHUP`) does not change `fake_ip_range`, `upstream_dns` or host port forwarding.
+- Hot reload (`SIGHUP`) does not change `fake_ip_range`, `upstream_dns` or the port forwarding settings (switches, exclusions, check interval).
 - Fake IP mappings are not written to disk; they are lost on restart.
 - The NAT table holds at most about 1.03 million entries (including those kept for 75 s after closing), i.e. a sustained rate of about 13,800 new connections per second; at most 8192 connections are relayed at once (fewer with a low fd limit).
   Beyond that, new connections get an RST at once instead of hanging in retries.
@@ -463,10 +484,11 @@ CHANGELOG.md           changes per version, used as the release notes
 | Throughput does not go up | The rate line of `kill -USR1`; if the thread named `tun` in `top -H -p <pid>` is near 100%, proxytun's own limit (about 1 GB/s) is reached; otherwise the bottleneck is the proxy |
 | Domains do not resolve / resolve slowly | The `dns:` lines of `-v`; `dns_forward_failed` in the stats (warned the first time the upstream does not answer); check `upstream_dns` |
 | The proxy sees an IP instead of a domain | The program did not go through the fake DNS (DoH, hard-coded IP, resolving through nscd / systemd-resolved): is the port in `sniff_ports`? Is the address a private address, or covered by an `ip-cidr` rule (neither is sniffed)? |
-| The program cannot reach the local `127.0.0.1:P` | Was the service started after proxytun (then restart, or connect through the host's IP, see [Reaching the host's IP and Docker containers](#reaching-the-hosts-ip-and-docker-containers))? Is the port in `host_ports_exclude`, or is `--no-host-ports` in use? The startup log lists the forwarded ports |
+| The program cannot reach the local `127.0.0.1:P` | If the service has only just started, wait two seconds (`ports_scan_interval_ms`). Is the port in `host_ports_exclude`, or is `--no-host-ports` in use? `host port reachable inside` / `host ports reachable inside` in the log list the forwarded ports |
+| The host cannot reach a port the program listens on | Does the log say `the program's port … cannot be opened on the host` (taken there)? Is `program_ports_forward = true` set (it is off by default)? Is the port in `program_ports_exclude`, or is `--no-program-ports` in use? It is opened on loopback addresses only, not on the host's IP |
 | Connecting to the host's IP, a container IP and the like gives an empty reply after a long wait (curl says `Empty reply from server`) | The log shows `decision=Proxy` for that connection: the address went to the proxy, which cannot reach it. Put the network in `localnet`, see [Reaching the host's IP and Docker containers](#reaching-the-hosts-ip-and-docker-containers) |
 | Listening inside the namespace fails with `EADDRINUSE` | A service on the host has the same port and was forwarded in: exclude it with `host_ports_exclude` |
-| Connections hang | The drop counters in the stats: `dropped_no_flow` (TCP packets with no matching connection), `dropped_table_full` (NAT table full), `relays_refused` (the limit of concurrently relayed connections is reached; a warning at startup states the limit; with CentOS 7's default fd limit of 4096 it is about 1870), `dropped_dns_busy` (1024 DNS queries already in flight), `dropped_unparsed` (IPv6, fragments), `dropped_other_proto` (ICMP etc.) |
+| Connections hang | The drop counters in the stats: `dropped_no_flow` (TCP packets with no matching connection), `dropped_table_full` (NAT table full), `relays_refused` (the limit of concurrently relayed connections is reached; a warning at startup states the limit; with CentOS 7's default fd limit of 4096 it is about 1840, fewer the more host ports are forwarded at startup), `dropped_dns_busy` (1024 DNS queries already in flight), `dropped_unparsed` (IPv6, fragments), `dropped_other_proto` (ICMP etc.) |
 
 ## License
 

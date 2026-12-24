@@ -131,11 +131,11 @@ impl Witness {
     }
 }
 
-/// Take the name `WITNESS_NAME`: as the command (`comm`, what pkill and
+/// Take the name `name`: as the command (`comm`, what pkill and
 /// killall match) and as the command line (`pkill -f`, `ps`), overwriting
 /// the arguments we were started with.
-unsafe fn rename_self() {
-    let name = WITNESS_NAME.as_bytes();
+pub unsafe fn rename_self(name: &str) {
+    let name = name.as_bytes();
     // comm holds at most 15 bytes and a NUL (TASK_COMM_LEN is 16).
     let mut comm = [0u8; 16];
     comm[..name.len()].copy_from_slice(name);
@@ -177,7 +177,7 @@ fn mask_of(set: &libc::sigset_t) -> u64 {
 /// pending, drain on any other byte; on EOF (proxytun is gone, or done with
 /// us), quit. Reports its pid on `back` once it is ready.
 unsafe fn witness_loop(ctl: libc::c_int, back: libc::c_int, set: &libc::sigset_t) -> ! {
-    rename_self();
+    rename_self(WITNESS_NAME);
     // Nothing but the pipes stays open: the program must not find stray fds
     // of ours in a process it can see.
     for fd in 0..1024 {

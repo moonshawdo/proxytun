@@ -96,7 +96,7 @@ pstree -pu $(pgrep -f 'proxytun --proxy' | head -1)
 ps -o user,pid,ppid,pgid,sid,cmd --ppid $(pgrep -f 'proxytun --proxy' | head -1)
 ```
 
-Expected: the process tree has only your user (sudo and the privileged helper have exited); the parent of `sleep` is proxytun, and its process group (PGID) is the same as proxytun's.
+Expected: the process tree has only your user (sudo and the privileged helper have exited); the parent of `sleep` is proxytun, and its process group (PGID) is the same as proxytun's; a `port-agent` (the port agent) in a session of its own is expected too.
 
 ## 6. Debugging tools
 

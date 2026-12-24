@@ -34,6 +34,9 @@ for the mechanisms behind each setting see [ARCHITECTURE.md](ARCHITECTURE_en.md)
 | `sniff_timeout_ms` | integer (ms) | `300` | 1–10000 | hot reload |
 | `host_ports_forward` | bool | `true` | | restart |
 | `host_ports_exclude` | array of ports | `[]` | 0–65535 | restart |
+| `program_ports_forward` | bool | `false` | | restart |
+| `program_ports_exclude` | array of ports | `[]` | 0–65535 | restart |
+| `ports_scan_interval_ms` | integer (ms) | `2000` | 100–60000 | restart |
 | `retries` | integer | `2` | ≥ 0 | hot reload |
 | `connect_timeout_ms` | integer (ms) | `10000` | 100–60000 | hot reload |
 | `handshake_timeout_ms` | integer (ms) | `10000` | 100–60000 | hot reload |
@@ -73,12 +76,12 @@ so it can always read this file; to keep the password from it, use the environme
 
 | Takes effect on hot reload | Needs a restart |
 |---|---|
-| `[[rules]]`, `localnet`, `direct_to_proxies`, `[[proxies]]` / `[proxy]`, `[[groups]]`, `retries`, `connect_timeout_ms`, `handshake_timeout_ms`, all `sniff*`, all of `[health]` | `fake_ip_range`, `upstream_dns`, `host_ports_forward`, `host_ports_exclude` |
+| `[[rules]]`, `localnet`, `direct_to_proxies`, `[[proxies]]` / `[proxy]`, `[[groups]]`, `retries`, `connect_timeout_ms`, `handshake_timeout_ms`, all `sniff*`, all of `[health]` | `fake_ip_range`, `upstream_dns`, `host_ports_forward`, `host_ports_exclude`, `program_ports_forward`, `program_ports_exclude`, `ports_scan_interval_ms` |
 
 - Established connections are unaffected; new connections use the new config.
 - After a reload every proxy's health state and stats start over (all are treated as healthy), and health checks restart immediately under the new `[health]`.
 - A `--proxy` / `PROXYTUN_PROXY` given at startup still overrides the config's proxies after a reload.
-- The listening sockets for host port forwarding are created once, when the namespace is built; a reload does not change them.
+- The port forwarding settings (`host_ports_*`, `program_ports_*`, `ports_scan_interval_ms`) are not changed by a reload; ports opened and closed are followed by themselves, without one.
 
 ## 3. Top-level keys
 
@@ -183,19 +186,82 @@ It only peeks and consumes nothing; the byte stream between the program and the 
 
 ### 3.4 The host's local services
 
-`127.0.0.1` in the namespace is the namespace's own loopback, isolated from the host. At startup proxytun scans once for TCP ports on the host listening on loopback or wildcard addresses (`0.0.0.0`, `[::]`) and opens them on the namespace's loopback addresses;
+`127.0.0.1` in the namespace is the namespace's own loopback, isolated from the host. At startup, and then at regular intervals (`ports_scan_interval_ms`, 2 seconds by default), proxytun looks for TCP ports on the host listening on loopback or wildcard addresses (`0.0.0.0`, `[::]`) and opens them on the namespace's loopback addresses;
 the program's connections to those addresses are forwarded to the host (mapping table in [README](README_en.md#reaching-local-services)).
 
 #### `host_ports_forward`
 
 - Type: bool; default `true`; changing it needs a restart. The command-line option `--no-host-ports` is equivalent to `false`.
-- At most 250 addresses at a time (`[::]:P` counts as two), the excess is listed in a warn; port 53 is not forwarded (DNS must be answered by the fake DNS); listeners are forwarded whichever user owns them.
-- Ports opened on the host after startup are not seen; restart if you need them.
+- At most 250 addresses at a time (`[::]:P` counts as two), the excess is not forwarded (listed in full in a warn at startup; later on, one warn naming the first); port 53 is not forwarded (DNS must be answered by the fake DNS); listeners are forwarded whichever user owns them.
+- After startup the ports are checked at regular intervals: new ones are forwarded, closed ones go away (established connections are not affected). In sudo mode, ports below 1024 opened after startup are not forwarded (one warn), and those forwarded at startup stay.
+- A port the program already listens on is not forwarded: the program's own wins. It is forwarded only about 10 seconds after the program closed it, so a program restarting its server does not lose the port.
 
 #### `host_ports_exclude`
 
 - Type: array of port numbers; default `[]`; changing it needs a restart.
 - Ports not to forward. Use it when the program itself needs to listen on the same port number in the namespace; otherwise it gets `EADDRINUSE`.
+
+#### `program_ports_forward`
+
+- Type: bool; default `false`; changing it needs a restart. The command-line option `--no-program-ports` is equivalent to `false` and overrides a `true` in the config.
+- `true`: TCP ports the program (or a child of it) listens on, on loopback or wildcard addresses, are opened at the next check on the same port of the host, and closed when the program closes them. The mapping is the same as above.
+- **When to turn it on**: when the host has to connect to the program, such as the callback of a command-line tool's browser login (`http://localhost:port/callback`), or a dev server run by the program and opened in the host's browser. A program that only connects out does not need it.
+- Limits:
+  - Only loopback addresses (`127.x.x.x`, `[::1]`) are opened, so the LAN cannot reach them; but **every user** of the host can, the program's debug ports included. Use `program_ports_exclude` to open only some.
+  - TCP only, without port 53; at most 250 addresses at a time.
+  - A port already taken on the host cannot be opened (one warn), and is opened once it has been free for about 10 seconds (time for a service of the host to restart). Whole port numbers count: taken on only one of the IPv4 and IPv6 loopbacks, it is not opened on the other either.
+  - The port of an upstream proxy (`[[proxies]]`, `--proxy`, `PROXYTUN_PROXY`) on the host's loopback is never opened for the program, which could otherwise pose as the proxy while that is down, and get its password;
+    a reload with a new proxy on a port the program already has is refused, and the old config kept.
+  - With proxytun run as an ordinary user, ports below 1024 usually cannot be opened either.
+  - While open, the port is taken on the host: no other service there can listen on it.
+  - Each port opened or closed is one info line, so a program that opens many short-lived ports makes for a longer log.
+
+#### `program_ports_exclude`
+
+- Type: array of port numbers; default `[]`; changing it needs a restart.
+- Ports not to open on the host. Only has an effect with `program_ports_forward = true`.
+
+#### `ports_scan_interval_ms`
+
+- Type: integer, milliseconds; default `2000`; range 100–60000; changing it needs a restart. Both directions share it; with both off nothing is checked.
+- How often to check for ports opened and closed. A new port can be reached after this long at most, and a closed one is gone after this long at most.
+- **When to lower it**: where the delay matters, such as a login callback (the browser may come back before the port is open on the host, and get "connection refused"), set it to `1000`.
+- The CPU cost is inversely proportional to the interval. Measured on an i5-8265U, as a share of one core:
+
+  | | 2000 | 1000 |
+  |---|---|---|
+  | Default config, idle host | 0.15% | 0.28% |
+  | Both directions on, idle host | 0.29% | 0.53% |
+  | Both directions on, 200 listeners and 5000 connections on the host | 0.60% | 1.12% |
+
+#### Directions and exclude lists together
+
+Each direction has a switch and an exclude list of its own; they are independent, and either can be on alone:
+
+| Direction | Switch | Exclude list | What it gives |
+|---|---|---|---|
+| Host → namespace | `host_ports_forward` (on by default) | `host_ports_exclude` | The program reaches the host's services |
+| Namespace → host | `program_ports_forward` (off by default) | `program_ports_exclude` | The host reaches the program's services |
+
+An exclude list only concerns its own direction, but the two meet when both sides want the same port number. With a service on the host listening on port P, and the program wanting to listen on P too:
+
+| `host_ports_exclude` | The program listens on P | The program connects to `127.0.0.1:P` | The host connects to `127.0.0.1:P` |
+|---|---|---|---|
+| without P | Fails with `EADDRINUSE` (P is taken by the forward) | The host's service | The host's service |
+| with P | Works | The program's own | The host's service |
+
+- In the second case the program's P cannot be opened on the host even with `program_ports_forward = true` (the host's service has it; one warn). To reach the program from the host, have it use another port; to avoid the warn, put P in `program_ports_exclude` as well.
+- If no service on the host uses P, `host_ports_exclude` is not needed: proxytun leaves out the listeners it opened itself on either side, so nothing is forwarded back and forth.
+- With several proxytun running: a port one of them opens on the host with `program_ports_forward = true` is a host port to the others and is forwarded into them, where a program listening on the same port gets `EADDRINUSE`.
+  For each to have its own, list the port in the others' `host_ports_exclude`.
+
+Example: the host can open the program's dev server on port 3000, debug port 9229 stays inside, and the host and the program each have an 8080 of their own:
+
+```toml
+program_ports_forward = true
+program_ports_exclude = [9229, 8080]
+host_ports_exclude = [8080]
+```
 
 ### 3.5 Retries
 
@@ -228,7 +294,7 @@ so the worst case is (`retries` + 1) × that time (90 seconds with the default `
 #### `connect_timeout_ms`
 
 - Type: integer, milliseconds; default `10000`; range 100–60000; hot-reloadable (applies to connections made afterwards).
-- The longest proxytun waits when making an outgoing TCP connection, of all three kinds: to a proxy, direct (`direct` rules, `localnet`, `direct_to_proxies`), and to a local service via host port forwarding.
+- The longest proxytun waits when making an outgoing TCP connection, of all four kinds: to a proxy, direct (`direct` rules, `localnet`, `direct_to_proxies`), to a local service via host port forwarding, and from the host to the program's port (`program_ports_forward`).
 - On timeout the program gets an RST and sees the connection reset at once instead of hanging: left to the kernel's own SYN retries it would take about 2 minutes, holding a relay slot the whole time
   (as happens when a service on the host is stuck or its accept queue is full).
 - A timeout connecting to a proxy is the proxy's fault: it counts toward health (`[health] fail_threshold` consecutive failures mark it DOWN), and another group member is tried per `retries`.
@@ -267,7 +333,7 @@ timeout_ms = 10000
 - A proxy marked DOWN is no longer selected, so it returns to healthy only when a health probe succeeds (it also recovers when a connection started before it was marked DOWN later succeeds or gets an answer from the proxy).
 - When all members of a group are DOWN, connections through that group fail at once (`no healthy proxy available`); they do not go direct.
 - When local resources run short (open files, memory, ephemeral ports), probes are skipped and not counted as failures.
-- Logs: a health probe that marks a proxy DOWN logs a warn (`proxy marked DOWN`); a proxy marked DOWN by failures of real connections only gets the `dial failed` warn of that connection; recovery logs an info, a single failed probe logs a debug. `kill -USR1 <proxytun pid>` prints each proxy's state and counters.
+- Logs: a health probe that marks a proxy DOWN logs a warn (`proxy marked DOWN`); a proxy marked DOWN by failures of real connections only gets the `dial failed` warn of that connection; recovery through a health probe logs an info, a single failed probe logs a debug. `kill -USR1 <proxytun pid>` prints each proxy's state and counters.
 
 ## 5. `[[proxies]]` upstream proxies
 
@@ -400,7 +466,7 @@ Which kinds of rules are consulted depends on what the target is:
 - With an override, the config file is parsed first and validated after the override is applied, so the config file may be missing, or may contain only rules and no proxies.
 - The override replaces all proxies; rules that named another group (`group = "hk"`) also go through this proxy, with one warn at startup and one on each hot reload.
 - The log level and log file can only be set on the command line (`-q`, `-v`, `--log-level`, `--log-file`, `PROXYTUN_LOG`), not in the config file; see the "Logging" section of the README.
-  `--no-sudo` is likewise command-line only; `--no-host-ports` corresponds to `host_ports_forward = false` in the config file.
+  `--no-sudo` is likewise command-line only; `--no-host-ports` and `--no-program-ports` correspond to `host_ports_forward = false` and `program_ports_forward = false` in the config file.
 
 ## 9. Examples
 
@@ -533,7 +599,7 @@ Config errors at startup or on hot reload, with their messages and causes:
 | ``no group named 'default' (rules without `group` use it)`` | `[[groups]]` is present but there is no `default` group |
 | `health.interval_secs must be between 1 and 3600` etc. | A `[health]` value is out of range |
 | `sniff_timeout_ms must be between 1 and 10000` | Same as above |
-| `connect_timeout_ms must be between 100 and 60000` / `handshake_timeout_ms must be between 100 and 60000` | Same as above |
+| `connect_timeout_ms must be between 100 and 60000` / `handshake_timeout_ms must be between 100 and 60000` / `ports_scan_interval_ms must be between 100 and 60000` | Same as above |
 | `bad fake_ip_range …` / `fake_ip_range prefix must be between /8 and /22 …` | Not an IPv4 CIDR, or the prefix length is out of range (a range narrower than /22 must be widened) |
 | `bad upstream_dns …` | Not `IP:port` |
 | `bad localnet entry …` | Not a valid CIDR |

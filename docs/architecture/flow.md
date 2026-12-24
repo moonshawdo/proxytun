@@ -73,9 +73,10 @@ sequenceDiagram
     PT->>S: fork, 立即 execv(/proc/self/exe, __proxytun_setup)
     S->>K: unshare(USER | NET | NS), 写 uid_map / gid_map
     S->>K: bind mount resolv.conf, lo up<br/>建 tun0, 地址与 MTU, 默认路由<br/>建捕获监听, 绑定主机端口的监听
-    S-->>PT: SCM_RIGHTS 交回 TUN fd、捕获监听、主机端口监听
+    Note over S: double-fork 端口代理 port-agent, 它留在命名空间里
+    S-->>PT: SCM_RIGHTS 交回 TUN fd、捕获监听、端口代理的 socket、主机端口监听
     Note over S: 等放行 (读控制 socket)
-    Note over PT: 提高自己的打开文件数上限, 算出中继上限<br/>启动 tokio: 中继、主机端口、清扫、健康探测、信号<br/>启动 tun 线程
+    Note over PT: 提高自己的打开文件数上限, 算出中继上限<br/>启动 tokio: 中继、主机端口、端口监视、清扫、健康探测、信号<br/>启动 tun 线程
     PT->>S: 放行 (写 1 字节)
     S->>K: 恢复信号屏蔽与处置, execvp(程序), pid 不变
     Note over PT: 主线程 waitpid(-1) 直到整棵进程树结束

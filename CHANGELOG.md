@@ -7,6 +7,20 @@ made. The release workflow publishes the section of the version being released
 as its GitHub release notes, followed by the downloads, so every release needs
 one here.
 
+## v0.2.0
+
+### ✨ New features
+
+- Host ports opened after startup are reachable from the program too, by default
+  within about 2 seconds, and closed ones go away; no restart needed. In sudo mode,
+  ports below 1024 are still forwarded only if they were listening at startup.
+- `program_ports_forward = true` opens the TCP ports the program listens on on the
+  host's loopback (login callbacks, dev servers), never on an outward address. Off by
+  default, as every user of the host can then connect to them. Leave out single ports
+  with `program_ports_exclude`; `--no-program-ports` turns it off for one run.
+- `ports_scan_interval_ms` (default 2000) sets how often to check for ports opened
+  and closed, in both directions; 1000 suits login callbacks and the like.
+
 ## v0.1.0
 
 First release.

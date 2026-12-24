@@ -4,13 +4,14 @@
 //! The namespace is set up by a fresh proxytun process (see netns.rs) before
 //! the tokio runtime starts.
 
+use crate::agent::Agent;
 use crate::ctl::{self, UsernsUnusable};
 use crate::nat::Nat;
 use crate::netns::{self, Addrs, Setup};
 use crate::signals::{self, Exit};
 use crate::state::{self, Shared};
 use crate::witness::Witness;
-use crate::{accept, capture, hostports, sudo};
+use crate::{accept, capture, hostports, portwatch, sudo};
 use anyhow::{Context, Result};
 use ipnet::Ipv4Net;
 use proxytun_core::config::proxy_url::url_has_credentials;
@@ -18,6 +19,7 @@ use proxytun_core::config::{Config, HealthCfg};
 use proxytun_core::health;
 use proxytun_core::live::build_live;
 use proxytun_core::net::fakeip::FakePool;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -29,6 +31,7 @@ pub struct Args {
     pub proxy: Option<String>,
     pub no_sudo: bool,
     pub no_host_ports: bool,
+    pub no_program_ports: bool,
     pub argv: Vec<std::ffi::OsString>,
 }
 
@@ -152,18 +155,20 @@ pub fn run(args: Args) -> Result<Exit> {
     // Orphans of the program's tree are re-parented to us, so we can wait for
     // all of it.
     unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+    let host_ports = cfg.host_ports_forward && !args.no_host_ports;
+    let program_ports = cfg.program_ports_forward && !args.no_program_ports;
     let setup = Setup {
         argv: args.argv.clone(),
         fake_range: fake_net,
-        forwards: if cfg.host_ports_forward && !args.no_host_ports {
+        forwards: if host_ports {
             hostports::scan(&cfg.host_ports_exclude)
         } else {
             Vec::new()
         },
     };
-    let (child, ns) = spawn_program(&setup, args.no_sudo)?;
+    let (child, ns, by_sudo) = spawn_program(&setup, args.no_sudo)?;
     // Only after the fork, so the program keeps the original open-file limit.
-    let relays = relay_capacity(raise_fd_limit(), ns.forwards.len());
+    let relays = relay_capacity(raise_fd_limit(), ns.forwards.len() + LATER_PORTS);
     // A caller that ignores SIGCHLD (that survives exec) would have the kernel
     // reap our children unasked, the program's exit status with them. The
     // program, forked already and waiting for the go-ahead, keeps the
@@ -173,9 +178,31 @@ pub fn run(args: Args) -> Result<Exit> {
     let ctl::Handover {
         tun,
         listener,
+        agent,
         forwards,
         ..
     } = ns;
+    // With nothing for it to do, dropping the socket ends it, and nobody
+    // waits for more than that.
+    let agent = (host_ports || program_ports)
+        .then(|| Agent::connect(agent))
+        .and_then(|r| {
+            r.inspect_err(|e| {
+                tracing::warn!("the port agent: {e:#}; ports opened from now on, on either side, are not noticed")
+            })
+            .ok()
+        })
+        .map(Arc::new);
+    // Before anything is opened for the program: none of these may be.
+    let proxy_ports = Arc::new(portwatch::ProxyPorts::default());
+    proxy_ports.reserve(live.registry.nodes.iter().map(|n| n.addr))?;
+    let watch = portwatch::Watch {
+        keep_low: by_sudo,
+        proxy_ports: proxy_ports.clone(),
+        host: host_ports.then(|| cfg.host_ports_exclude.clone()),
+        program: program_ports.then(|| cfg.program_ports_exclude.clone()),
+        every: std::time::Duration::from_millis(cfg.ports_scan_interval_ms),
+    };
     // Shared with the sweeper, which writes resets to the programs.
     let tun = Arc::new(tun);
     if !forwards.is_empty() {
@@ -201,7 +228,8 @@ pub fn run(args: Args) -> Result<Exit> {
         .enable_all()
         // Blocking work is resolving host names for direct rules
         // (getaddrinfo, seconds on a slow resolver; at most
-        // relay::MAX_LOOKUPS at once). Each thread counts against the user's
+        // relay::MAX_LOOKUPS at once), and brief work for the ports
+        // forwarded (portwatch.rs, the port agent). Each thread counts against the user's
         // process limit, which the program shares; the default would allow
         // 512.
         .max_blocking_threads(64)
@@ -210,8 +238,15 @@ pub fn run(args: Args) -> Result<Exit> {
     // The async side (spawned from inside the runtime, as tokio::spawn needs),
     // then the TUN thread: both must be serving before the program runs.
     rt.block_on(async {
-        let prober = start_services(&sh, &tun, listener, forwards, cfg.health.clone())?;
-        spawn_signal_handlers(sh.clone(), args.config.clone(), proxy_override, prober);
+        let prober = start_services(
+            &sh,
+            &tun,
+            listener,
+            forwards,
+            cfg.health.clone(),
+            agent.clone().map(|a| (a, watch)),
+        )?;
+        spawn_signal_handlers(sh.clone(), args.config.clone(), proxy_override, proxy_ports, prober);
         if let Some(fd) = exit_fd {
             signals::spawn_exit_signal_task(fd, main_pid.clone(), witness);
         }
@@ -232,7 +267,7 @@ pub fn run(args: Args) -> Result<Exit> {
     // Everything is serving: let the program exec.
     child.go()?;
 
-    let exit = signals::wait_tree(child.pid, &main_pid, tree_witness.as_deref());
+    let exit = signals::wait_tree(child.pid, &main_pid, tree_witness.as_deref(), agent.as_deref());
     // Don't wait for blocking tasks still running (a slow host name lookup),
     // as dropping the runtime would.
     rt.shutdown_background();
@@ -241,8 +276,8 @@ pub fn run(args: Args) -> Result<Exit> {
 
 /// Start the program in its namespace, waiting for the go-ahead: through a
 /// user namespace of our own, or where that is unusable, through sudo and
-/// its root helper (unless `no_sudo`).
-fn spawn_program(setup: &Setup, no_sudo: bool) -> Result<(ctl::Child, ctl::Handover)> {
+/// its root helper (unless `no_sudo`). Also says whether it took sudo.
+fn spawn_program(setup: &Setup, no_sudo: bool) -> Result<(ctl::Child, ctl::Handover, bool)> {
     match netns::spawn(setup) {
         Err(e) if e.is::<UsernsUnusable>() => {
             if no_sudo {
@@ -259,23 +294,24 @@ fn spawn_program(setup: &Setup, no_sudo: bool) -> Result<(ctl::Child, ctl::Hando
                      ssh, git, sudo) fail"
                 );
             }
-            Ok((child, ns))
+            Ok((child, ns, true))
         }
         // Started, or failed for a reason other than user namespaces: sudo
         // would not help.
-        r => r,
+        r => r.map(|(child, ns)| (child, ns, false)),
     }
 }
 
 /// Serve the namespace, on the runtime: the relay's and the host ports'
-/// accept loops, the sweeper, and health probes of the proxies. Returns the
-/// prober, which SIGHUP replaces.
+/// accept loops, the watch for ports opened later, the sweeper, and health
+/// probes of the proxies. Returns the prober, which SIGHUP replaces.
 fn start_services(
     sh: &Arc<Shared>,
     tun: &Arc<OwnedFd>,
     listener: std::net::TcpListener,
     forwards: Vec<(SocketAddr, std::net::TcpListener)>,
     health_cfg: HealthCfg,
+    watch: Option<(Arc<Agent>, portwatch::Watch)>,
 ) -> Result<tokio::task::JoinHandle<()>> {
     // tokio's from_std leaves non-blocking mode to us: a blocking accept
     // would stall a runtime worker.
@@ -283,13 +319,17 @@ fn start_services(
     let listener = tokio::net::TcpListener::from_std(listener)?;
     tokio::spawn(accept::run_relay(listener, sh.clone()));
     // One accept loop per host port bound inside the namespace.
+    let mut started = BTreeMap::new();
     for (addr, l) in forwards {
         l.set_nonblocking(true)?;
-        tokio::spawn(hostports::serve(
-            tokio::net::TcpListener::from_std(l)?,
+        let l = tokio::net::TcpListener::from_std(l)?;
+        started.insert(
             addr,
-            sh.clone(),
-        ));
+            tokio::spawn(hostports::serve(l, addr, hostports::Side::Host, sh.clone())),
+        );
+    }
+    if let Some((agent, watch)) = watch {
+        tokio::spawn(portwatch::run(sh.clone(), agent, watch, started));
     }
     tokio::spawn(capture::run_sweeper(tun.clone(), sh.clone()));
     Ok(health::spawn(sh.live().registry.nodes.clone(), health_cfg))
@@ -335,10 +375,13 @@ fn raise_fd_limit() -> u64 {
     l.rlim_cur
 }
 
+/// Fds set aside for listeners of ports opened while the program runs.
+const LATER_PORTS: usize = 64;
+
 /// How many connections may be relayed at once with `soft` open files: two
 /// fds each, once the rest is set aside: some 64 fixed ones (the TUN device,
-/// the listener, the runtime, health probes), the `host_ports` listeners,
-/// and as many DNS forwards and host name lookups as may run at once; but
+/// the listener, the runtime, health probes), the `host_ports` listeners
+/// (with `LATER_PORTS`), and as many DNS forwards and host name lookups as may run at once; but
 /// at most half a small limit. `MAX_RELAYS` at most. Beyond it a connection
 /// is reset at once (`relays_refused`), instead of waiting in the accept
 /// queue for an fd, or failing its dial.
@@ -375,6 +418,7 @@ fn spawn_signal_handlers(
     sh: Arc<Shared>,
     cfg_path: PathBuf,
     proxy_override: Option<String>,
+    proxy_ports: Arc<portwatch::ProxyPorts>,
     mut prober: tokio::task::JoinHandle<()>,
 ) {
     use tokio::signal::unix::{signal, SignalKind};
@@ -390,7 +434,13 @@ fn spawn_signal_handlers(
                 _ = hup.recv() => {
                     // Load the file (the --proxy override still applies) and build the new
                     // state in full before swapping anything in.
-                    match load_config(&cfg_path, proxy_override.as_deref()).and_then(|c| build_live(&c).map(|l| (c, l))) {
+                    let loaded = load_config(&cfg_path, proxy_override.as_deref()).and_then(|c| {
+                        let live = build_live(&c)?;
+                        // Last: from here on the new proxies may be connected to.
+                        proxy_ports.reserve(live.registry.nodes.iter().map(|n| n.addr))?;
+                        Ok((c, live))
+                    });
+                    match loaded {
                         Ok((c, live)) => {
                             let nodes = live.registry.nodes.clone();
                             // New connections get the new state; those being relayed
@@ -399,7 +449,7 @@ fn spawn_signal_handlers(
                             // Probe the new proxies: the old prober holds the old nodes.
                             prober.abort();
                             prober = health::spawn(nodes, c.health.clone());
-                            tracing::info!("configuration reloaded (rules, localnet, proxies, groups; fake_ip_range and upstream_dns need a restart)");
+                            tracing::info!("configuration reloaded (rules, localnet, proxies, groups; fake_ip_range, upstream_dns and the port forwarding settings need a restart)");
                         }
                         Err(e) => tracing::error!("reload failed, keeping the old configuration: {e:#}"),
                     }

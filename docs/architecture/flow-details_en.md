@@ -114,6 +114,8 @@ flowchart TD
 - **Host port forwarding** uses a separate accept loop (`hostports.rs`): when a listening socket in the namespace on the same address as on the host receives a connection, the same address is connected to from the host
   and data is copied both ways; it shares the relay slots, and on error likewise sends RST to both ends. Mapping: `127.x.x.x:P` maps to itself, `0.0.0.0:P` to `127.0.0.1:P`,
   `[::1]:P` to itself, `[::]:P` to `127.0.0.1:P` and `[::1]:P`; port 53 is not forwarded.
+  After startup the ports are checked again every `ports_scan_interval_ms` (2 seconds by default): newly opened ones become reachable, closed ones go away. With `program_ports_forward = true` (off by default) the other direction is forwarded too:
+  ports the program listens on are opened on the host's loopback by the same mapping.
 
 ### 3.6 Fake DNS
 

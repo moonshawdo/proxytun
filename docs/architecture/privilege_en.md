@@ -56,11 +56,11 @@ sequenceDiagram
     Note over H: checks: the socket's creator is an ancestor of the helper within 4 levels and belongs to SUDO_UID<br/>uid/gid from SO_PEERCRED, supplementary groups from the creator's /proc<br/>security context and seccomp same as the caller's, itself not traced<br/>reads the caller's 16 resource limits
     H->>H: creates empty network + mount namespaces
     H->>C: fork (still root at this point)
-    Note over C: with use_pty, first setsid to leave sudo's session<br/>resource limits set to the caller's values<br/>drops to the caller: supplementary groups, gid, uid<br/>session keyring: root's replaced with a new one<br/>confirms no capabilities, sets no_new_privs<br/>reads the queued request and fds only after dropping privileges
+    Note over C: with use_pty, first setsid to leave sudo's session<br/>resource limits set to the caller's values<br/>drops to the caller: supplementary groups, gid, uid<br/>session keyring: root's replaced with a new one<br/>confirms no capabilities, sets no_new_privs<br/>forks the port agent port-agent as the user<br/>reads the queued request and fds only after dropping privileges
     C->>H: the raw request (bytes only, over a pipe)
     Note over C: umask, stdio, working directory, environment
     Note over H: rechecks the request item by item<br/>configures the namespaces: resolv.conf, TUN, addresses, routes, listeners<br/>puts the program in proxytun's process group
-    H-->>PT: TUN fd, capture listener, host port listeners, program pid
+    H-->>PT: TUN fd, capture listener, the port agent's socket, host port listeners, program pid
     H->>SU: exits
     PT->>C: go-ahead
     C->>C: inherited fds back at their original numbers, exec the program

@@ -292,7 +292,12 @@ mod tests {
         sh.relay_slots = Arc::new(tokio::sync::Semaphore::new(0));
         let sh = Arc::new(sh);
         tokio::spawn(run_relay(relay, sh.clone()));
-        tokio::spawn(crate::hostports::serve(host_port, to_host_port, sh.clone()));
+        tokio::spawn(crate::hostports::serve(
+            host_port,
+            to_host_port,
+            crate::hostports::Side::Host,
+            sh.clone(),
+        ));
         // One connection over the cap on each loop: two refused, within the
         // same 10 s.
         let _a = TcpStream::connect(to_relay).await.unwrap();
@@ -320,7 +325,12 @@ mod tests {
         };
         let sh = Arc::new(shared(sa("127.0.0.1:9")));
         tokio::spawn(run_relay(failing(), sh.clone()));
-        tokio::spawn(crate::hostports::serve(failing(), sa("127.0.0.1:9").into(), sh.clone()));
+        tokio::spawn(crate::hostports::serve(
+            failing(),
+            sa("127.0.0.1:9").into(),
+            crate::hostports::Side::Host,
+            sh.clone(),
+        ));
         // Each loop fails several times over (retrying every 20 ms).
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(count_in(&lines, "accept:"), 1, "one line, whichever loop failed");

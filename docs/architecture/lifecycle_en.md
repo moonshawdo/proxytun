@@ -19,6 +19,9 @@ flowchart TD
     CH -. "reparented to it when orphaned" .-> PT
     WIT["witness process signal-witness<br/>process group G, blocks INT / QUIT / TERM"]
     PT -. "double-fork, connected by a pipe" .-> WIT
+    AG["port agent port-agent<br/>in the namespace, own session, blocks every signal"]
+    PROG -. "double-fork before exec" .-> AG
+    AG -. "reparented to" .-> PT
 ```
 
 - **subreaper.** proxytun sets `PR_SET_CHILD_SUBREAPER`, so the program's orphaned processes are reparented to it; the main thread's `waitpid(-1)` waits until the whole process tree has ended
@@ -27,6 +30,7 @@ flowchart TD
   (both `comm` and the command line), so `pkill proxytun`, `killall proxytun` and `pidof proxytun` do not pick it.
   When proxytun is pid 1 of its pid namespace (a container without `--init`) or was made a subreaper beforehand, the orphaned witness is reparented back to it, so after the program is reaped
   proxytun closes the witness's pipe so that it exits and is reaped.
+- **The port agent** (`port-agent`) is double-forked too, but stays in the namespace, in a session of its own, with every signal blocked. It is reparented to proxytun, which ends it once the program is reaped and no other child is to be seen (under `hidepid` the agent itself is not visible in `/proc` either), so it does not affect "waiting for the whole tree".
 - **Under sudo `use_pty`** the program has left sudo's session and runs in its own session and process group, not in G (section 5).
 
 ### 6.2 Signals

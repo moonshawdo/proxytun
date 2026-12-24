@@ -11,12 +11,27 @@ pub struct ProcStat {
 }
 
 pub fn proc_stat(pid: libc::pid_t) -> Option<ProcStat> {
-    parse_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    // The name need not be UTF-8: the kernel cuts it at 15 bytes, mid-character if need be.
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_stat(&String::from_utf8_lossy(&stat))
 }
 
 /// The process group of `pid`.
 pub fn pgrp_of(pid: libc::pid_t) -> Option<libc::pid_t> {
     proc_stat(pid).map(|s| s.pgrp)
+}
+
+/// The children of `pid`, zombies included (those /proc shows us: with
+/// `hidepid`, other users' and non-dumpable ones are missing). Empty if /proc
+/// cannot be read.
+pub fn children_of(pid: libc::pid_t) -> Vec<libc::pid_t> {
+    let Ok(all) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    all.flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .filter(|&p| proc_stat(p).is_some_and(|s| s.ppid == pid))
+        .collect()
 }
 
 /// "pid (comm) state ppid pgrp session ...": comm may hold spaces and
@@ -43,6 +58,20 @@ pub fn parse_kernel(release: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_whose_name_is_cut_mid_character_is_still_found() {
+        std::thread::spawn(|| {
+            // SAFETY: names this thread only, with a NUL-terminated string.
+            let tid = unsafe {
+                libc::prctl(libc::PR_SET_NAME, c"my\xe6\x9c".as_ptr());
+                libc::syscall(libc::SYS_gettid) as libc::pid_t
+            };
+            assert_eq!(pgrp_of(tid), Some(unsafe { libc::getpgrp() }));
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn pgrp_is_read_past_a_command_name_with_spaces_and_parens() {

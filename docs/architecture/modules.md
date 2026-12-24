@@ -11,7 +11,7 @@
 | crate | 职责 | 与捕获方式的关系 |
 |---|---|---|
 | `crates/proxytun-core` | 代理侧：配置、规则、负载均衡与健康检查、SOCKS5 / HTTP 握手、假 IP 池、假 DNS 应答与转发、嗅探、中继 | 与捕获方式无关：只接收捕获侧交来的连接(`relay::route()`:一条已 accept 的连接和它的原目标)与 DNS 查询(`dns::respond` / `serve_tcp`);TUN、命名空间等捕获细节都在 `crates/proxytun` |
-| `crates/proxytun` | 捕获侧与程序：命名空间、TUN、地址改写、sudo 助手、见证进程、主机端口转发、自检、命令行 | 把捕获到的连接和 DNS 查询交给 core |
+| `crates/proxytun` | 捕获侧与程序：命名空间、TUN、地址改写、sudo 助手、见证进程、端口转发、自检、命令行 | 把捕获到的连接和 DNS 查询交给 core |
 
 ```mermaid
 flowchart LR
@@ -24,7 +24,7 @@ flowchart LR
         APP --> SUDO["sudo/<br/>特权助手<br/>client.rs, helper.rs, program.rs"]
         APP --> CAP["capture.rs<br/>TUN 循环, 清扫"]
         APP --> ACC["accept.rs<br/>中继 accept, 槽位"]
-        APP --> HP["hostports.rs<br/>主机端口"]
+        APP --> HP["hostports.rs<br/>端口映射与转发"]
         APP --> STATE["state.rs<br/>Shared, 统计"]
         APP --> WIT["witness.rs<br/>见证进程"]
         SIG --> WIT
@@ -54,6 +54,22 @@ flowchart LR
         APP --> CTL["ctl.rs<br/>控制通道"]
         NETNS --> CTL
         SUDO --> CTL
+        APP --> AGENT["agent.rs<br/>端口代理"]
+        APP --> PW["portwatch.rs<br/>端口监视"]
+        PW --> AGENT
+        PW --> HP
+        PW --> NETCFG
+        PW --> STATE
+        HP --> AGENT
+        SIG --> AGENT
+        NETNS --> AGENT
+        SUDO --> AGENT
+        AGENT --> CTL
+        AGENT --> NETCFG
+        AGENT --> SYS
+        AGENT --> PFS
+        AGENT --> WIT
+        AGENT --> HP
         HP --> CTL
         CTL --> SYS
     end
@@ -106,22 +122,24 @@ flowchart LR
 |---|---|
 | `main.rs` | 命令行解析(程序名之后的参数原样交给程序)、拒绝经 sudo / setuid 以 root 运行、分派内部入口、`--doctor` 与正常运行 |
 | `logging.rs` | 日志初始化：stderr 从不阻塞、从不失败的写入器(见 [6.5](lifecycle.md#65-日志的写入)),或追加写 `--log-file` |
-| `app.rs` | 把各部分接起来：读配置与 `--proxy` 覆盖、建命名空间(userns,不能用时 sudo)、提高 fd 上限并算出中继上限、启动 tokio 上的服务(中继、主机端口、清扫、健康探测)与 tun 线程、放行程序;SIGHUP 热加载(并换掉健康探测)、SIGUSR1 统计 |
+| `app.rs` | 把各部分接起来：读配置与 `--proxy` 覆盖、建命名空间(userns,不能用时 sudo)、提高 fd 上限并算出中继上限、启动 tokio 上的服务(中继、主机端口、端口监视、清扫、健康探测)与 tun 线程、放行程序;SIGHUP 热加载(并换掉健康探测)、SIGUSR1 统计 |
 | `signals.rs` | 退出与 INT/QUIT/TERM:在任何线程之前屏蔽、改由 signalfd 读取，判断要不要转发给程序(问见证进程),等整棵进程树，按程序的方式退出(第 6 节) |
-| `netns.rs` | proxytun 自己的地址(`Addrs`:假 IP 范围最后一个 /24,假 IP 池不分配);准备进程：fork 后重新 exec 自己，建 user / 网络 / 挂载命名空间，写 `resolv.conf` 并 bind mount,建 TUN 与捕获监听，经 socketpair 交回 fd,等放行后 exec 程序;准备失败时杀掉并回收准备进程(它若已应答，正等放行，不会自己退出);exec 前恢复信号屏蔽和调用方的 SIGPIPE 处置 |
+| `netns.rs` | proxytun 自己的地址(`Addrs`:假 IP 范围最后一个 /24,假 IP 池不分配);准备进程：fork 后重新 exec 自己，建 user / 网络 / 挂载命名空间，写 `resolv.conf` 并 bind mount,建 TUN 与捕获监听，fork 端口代理，经 socketpair 交回 fd,等放行后 exec 程序;准备失败时杀掉并回收准备进程(它若已应答，正等放行，不会自己退出);exec 前恢复信号屏蔽和调用方的 SIGPIPE 处置 |
 | `ctl.rs` | proxytun 与建命名空间的一方(准备进程;sudo 模式下是特权助手及其 fork 出的程序一侧)之间的控制通道：一个 SOCK_SEQPACKET socket 上带 fd(SCM_RIGHTS)的消息、`OK` / `ERR` 应答(`recv_setup`,最多等 60 秒)、放行(`Child::go` / `wait_go`)、列表编码 |
 | `netcfg.rs` | 用 ioctl 配网(不依赖 `ip` 命令和 netlink):建 TUN、地址与 MTU、链路 up、默认路由、绑定监听 |
-| `sudo/` | sudo 模式，按进程身份分文件(见 [5.2](privilege.md#52-sudo-模式的流程)):`mod.rs`:请求的编码与解码、程序的身份 `Identity`、几方共用的常量与 socket 设置、拒绝经 sudo / setuid 以 root 运行(`root_refusal`);`client.rs`:proxytun 一侧，以用户身份运行(私有目录里的 unix socket、调 sudo、发请求和 fd);`helper.rs`:root 助手(校验调用者、安全上下文与资源限制，建空的命名空间并 fork 出程序一侧，重新校验请求，配置命名空间并交回);`program.rs`:fork 出的程序一侧(从 root 降为用户，再接收请求和 fd、转交助手，放行后 exec 程序) |
+| `sudo/` | sudo 模式，按进程身份分文件(见 [5.2](privilege.md#52-sudo-模式的流程)):`mod.rs`:请求的编码与解码、程序的身份 `Identity`、几方共用的常量与 socket 设置、拒绝经 sudo / setuid 以 root 运行(`root_refusal`);`client.rs`:proxytun 一侧，以用户身份运行(私有目录里的 unix socket、调 sudo、发请求和 fd);`helper.rs`:root 助手(校验调用者、安全上下文与资源限制，建空的命名空间并 fork 出程序一侧，重新校验请求，配置命名空间并交回);`program.rs`:fork 出的程序一侧(从 root 降为用户，启动端口代理，再接收请求和 fd、转交助手，放行后 exec 程序) |
 | `capture.rs` | tun 线程的包循环(TCP 按方向改写：捕获监听回给程序的包、程序发出的包;UDP 53 派给假 DNS、其他 UDP 回 ICMP),改写表清扫 |
 | `accept.rs` | 捕获监听 accept 之后：accept 循环与中继槽位(主机端口转发共用,超出上限立即 RST)、按改写表找回目标、假 IP 反查并钉住、TCP DNS 分派、交给 `relay::route`;中继中的连接(捕获的与主机端口的)各有一个守卫 `Relaying`,无论怎样结束都退出 `active` 计数;捕获的连接还会关闭它的改写表条目(主机端口转发的连接没有条目) |
 | `state.rs` | 共享状态 `Shared`(见 [4.4](#44-共享状态与线程))、同时中继的上限 `MAX_RELAYS`、统计计数(`Stats`),SIGUSR1 时打印总数、速率和每个代理节点的统计 |
 | `nat.rs` | 地址改写表：键的分配与回收、条目状态机、到期队列、分批清扫 |
 | `packet.rs` | IPv4 / TCP / UDP 头的解析、地址改写与增量校验和，构造 RST、UDP 应答、ICMP 端口不可达 |
-| `hostports.rs` | 启动时扫描主机上回环与通配地址的监听(`/proc/net/tcp`、`tcp6`),算出命名空间里要开的地址(监听由准备进程或特权助手绑定);accept 后把连接转到主机 |
+| `hostports.rs` | 读回环与通配地址的监听(`/proc/net/tcp`、`tcp6`),算出要在另一侧开的地址：启动时扫描一次主机(这批监听由准备进程或特权助手绑定),之后由 `portwatch.rs` 定期调用;accept 后把连接转到主机，或(`program_ports_forward`)转到程序的端口 |
+| `agent.rs` | 端口代理：留在命名空间里的小进程 `port-agent`,按需创建监听或 socket,经 SCM_RIGHTS 交回 proxytun |
+| `portwatch.rs` | 每隔 `ports_scan_interval_ms` 读主机的监听表，开了 `program_ports_forward`(默认关)时也读命名空间的，据此增减相应方向的端口转发，排除 proxytun 自己开的监听 |
 | `witness.rs` | 见证进程:double-fork、改名为 `signal-witness`、屏蔽 INT/QUIT/TERM,经管道回答"有哪些待处理信号" |
 | `doctor.rs` | `--doctor`:配置读不了或有错时记一项 FAIL,仍用默认设置检查主机;按真实路径建一次命名空间跑 `true`,报告架构、内核版本、TUN、模式(user namespace 不可用时报告 sudo 模式能否用)、Yama、主机端口、每个代理(按 `[health] timeout_ms` 探测) |
-| `procfs.rs` | 解析 `/proc/<pid>/stat` 里的父进程、进程组、会话(从最后一个 `)` 往后数，程序名含空格和括号也不错位)与内核版本号;信号转发、sudo 助手(校验调用者、加入进程组)、挂载传播方式、自检都用它 |
-| `sys.rs` | 几个模块共用的 libc 薄封装:close-on-exec 的管道(sudo 助手、见证进程)、由信号列表构造 `sigset_t`(signals、见证进程、准备进程 exec 前恢复屏蔽)、限时等 fd 可读 `readable_within`(控制通道的 `recv_setup`、sudo 助手) |
+| `procfs.rs` | 解析 `/proc/<pid>/stat` 里的父进程、进程组、会话(从最后一个 `)` 往后数，程序名含空格和括号也不错位)、一个进程的子进程、内核版本号;信号转发、sudo 助手(校验调用者、加入进程组)、挂载传播方式、端口代理的收尾、自检都用它 |
+| `sys.rs` | 几个模块共用的 libc 薄封装:close-on-exec 的管道(sudo 助手、见证进程)、由信号列表构造 `sigset_t`(signals、见证进程、准备进程 exec 前恢复屏蔽)、限时等 fd 可读 `readable_within`(控制通道的 `recv_setup`、sudo 助手、端口代理) |
 
 ### 4.3 `crates/proxytun-core` 各模块
 
@@ -159,6 +177,7 @@ proxytun 进程里各部分通过一个 `Shared` 结构(`state.rs`)共享状态�
 |---|---|
 | 主线程 | 启动完成后只做 `waitpid(-1)`,等程序的整棵进程树结束 |
 | `tun` 线程 | 阻塞读 TUN,写回转发的 TCP 包;数据面的瓶颈，见 [PERFORMANCE.md](../PERFORMANCE.md)。DNS 应答和清扫发出的 RST 由 tokio 线程直接写 TUN |
-| tokio 工作线程 | 中继、主机端口转发、DNS、健康探测、清扫、信号 |
-| tokio 阻塞线程池 | direct 规则对域名的 `getaddrinfo`、问见证进程;最多 64 个线程(都占用户的进程数额度) |
+| tokio 工作线程 | 中继、端口转发、端口监视、DNS、健康探测、清扫、信号 |
+| tokio 阻塞线程池 | direct 规则对域名的 `getaddrinfo`、问见证进程、读监听表、开监听、向端口代理要 socket;最多 64 个线程(都占用户的进程数额度) |
 | 见证进程 | 独立的小进程，与 proxytun 同一进程组(第 6 节) |
+| 端口代理 | 命名空间里的小进程 `port-agent`,在自己的会话里;按 proxytun 的请求创建监听或 socket,不搬运数据(第 6 节) |

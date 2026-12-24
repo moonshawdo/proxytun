@@ -11,7 +11,7 @@
 | crate | Responsibility | Relation to how traffic is captured |
 |---|---|---|
 | `crates/proxytun-core` | Proxy side: config, rules, load balancing and health checks, SOCKS5 / HTTP handshakes, fake IP pool, fake DNS answers and forwarding, sniffing, relay | Independent of the capture method: it only takes what the capture side hands over, connections (`relay::route()`: an accepted connection and its original target) and DNS queries (`dns::respond` / `serve_tcp`); capture details such as the TUN and namespaces stay in `crates/proxytun` |
-| `crates/proxytun` | Capture side and the binary: namespaces, TUN, address rewriting, sudo helper, witness process, host port forwarding, self-check, command line | Hands captured connections and DNS queries to core |
+| `crates/proxytun` | Capture side and the binary: namespaces, TUN, address rewriting, sudo helper, witness process, port forwarding, self-check, command line | Hands captured connections and DNS queries to core |
 
 ```mermaid
 flowchart LR
@@ -24,7 +24,7 @@ flowchart LR
         APP --> SUDO["sudo/<br/>privileged helper<br/>client.rs, helper.rs, program.rs"]
         APP --> CAP["capture.rs<br/>TUN loop, sweep"]
         APP --> ACC["accept.rs<br/>relay accept, slots"]
-        APP --> HP["hostports.rs<br/>host ports"]
+        APP --> HP["hostports.rs<br/>port mapping and forwarding"]
         APP --> STATE["state.rs<br/>Shared, stats"]
         APP --> WIT["witness.rs<br/>witness process"]
         SIG --> WIT
@@ -54,6 +54,22 @@ flowchart LR
         APP --> CTL["ctl.rs<br/>control channel"]
         NETNS --> CTL
         SUDO --> CTL
+        APP --> AGENT["agent.rs<br/>port agent"]
+        APP --> PW["portwatch.rs<br/>port watch"]
+        PW --> AGENT
+        PW --> HP
+        PW --> NETCFG
+        PW --> STATE
+        HP --> AGENT
+        SIG --> AGENT
+        NETNS --> AGENT
+        SUDO --> AGENT
+        AGENT --> CTL
+        AGENT --> NETCFG
+        AGENT --> SYS
+        AGENT --> PFS
+        AGENT --> WIT
+        AGENT --> HP
         HP --> CTL
         CTL --> SYS
     end
@@ -106,22 +122,24 @@ flowchart LR
 |---|---|
 | `main.rs` | Command-line parsing (arguments after the program name go to the program unchanged), refusing to run as root through sudo / setuid, dispatching internal entry points, `--doctor` and normal runs |
 | `logging.rs` | Log setup: a stderr writer that never blocks and never fails (see [6.5](lifecycle_en.md#65-writing-logs)), or appending to `--log-file` |
-| `app.rs` | Wires the parts together: reads the config and the `--proxy` override, builds the namespace (userns; sudo when that cannot be used), raises the fd limit and works out the relay cap, starts the services on tokio (relay, host ports, sweep, health probes) and the tun thread, gives the program the go-ahead; SIGHUP hot reload (also replaces the health probes), SIGUSR1 stats |
+| `app.rs` | Wires the parts together: reads the config and the `--proxy` override, builds the namespace (userns; sudo when that cannot be used), raises the fd limit and works out the relay cap, starts the services on tokio (relay, host ports, port watch, sweep, health probes) and the tun thread, gives the program the go-ahead; SIGHUP hot reload (also replaces the health probes), SIGUSR1 stats |
 | `signals.rs` | Exit and INT/QUIT/TERM: blocked before any thread exists and read from a signalfd instead; decides whether to forward them to the program (asks the witness process); waits for the whole process tree; exits the way the program did (section 6) |
-| `netns.rs` | proxytun's own addresses (`Addrs`: the last /24 of the fake IP range, never handed out by the fake IP pool); the setup process: re-execs itself after fork, creates the user / network / mount namespaces, writes `resolv.conf` and bind-mounts it, creates the TUN and the capture listener, hands the fds back over a socketpair, waits for the go-ahead, then execs the program; when setup fails, kills and reaps the setup process (if it has already answered, it is waiting for the go-ahead and will not exit by itself); restores the signal mask and the caller's SIGPIPE disposition before exec |
+| `netns.rs` | proxytun's own addresses (`Addrs`: the last /24 of the fake IP range, never handed out by the fake IP pool); the setup process: re-execs itself after fork, creates the user / network / mount namespaces, writes `resolv.conf` and bind-mounts it, creates the TUN and the capture listener, forks the port agent, hands the fds back over a socketpair, waits for the go-ahead, then execs the program; when setup fails, kills and reaps the setup process (if it has already answered, it is waiting for the go-ahead and will not exit by itself); restores the signal mask and the caller's SIGPIPE disposition before exec |
 | `ctl.rs` | The control channel between proxytun and the side that builds the namespace (the setup process; in sudo mode the privileged helper and the program side it forks): messages carrying fds (SCM_RIGHTS) on one SOCK_SEQPACKET socket, `OK` / `ERR` replies (`recv_setup`, waits at most 60 seconds), the go-ahead (`Child::go` / `wait_go`), list encoding |
 | `netcfg.rs` | Network setup with ioctl (no dependency on the `ip` command or netlink): creates the TUN, address and MTU, link up, default route, binds listeners |
-| `sudo/` | sudo mode, one file per process role (see [5.2](privilege_en.md#52-the-sudo-mode-flow)): `mod.rs`: request encoding and decoding, the program's identity `Identity`, constants and socket settings shared by the parties, refusing to run as root through sudo / setuid (`root_refusal`); `client.rs`: proxytun's side, run as the user (unix socket in a private directory, invoking sudo, sending the request and fds); `helper.rs`: the root helper (checks the caller, security context and resource limits, builds the empty namespaces and forks the program side, rechecks the request, configures the namespaces and hands them back); `program.rs`: the forked program side (drops from root to the user, then receives the request and fds and forwards the request to the helper, execs the program after the go-ahead) |
+| `sudo/` | sudo mode, one file per process role (see [5.2](privilege_en.md#52-the-sudo-mode-flow)): `mod.rs`: request encoding and decoding, the program's identity `Identity`, constants and socket settings shared by the parties, refusing to run as root through sudo / setuid (`root_refusal`); `client.rs`: proxytun's side, run as the user (unix socket in a private directory, invoking sudo, sending the request and fds); `helper.rs`: the root helper (checks the caller, security context and resource limits, builds the empty namespaces and forks the program side, rechecks the request, configures the namespaces and hands them back); `program.rs`: the forked program side (drops from root to the user, starts the port agent, then receives the request and fds and forwards the request to the helper, execs the program after the go-ahead) |
 | `capture.rs` | The tun thread's packet loop (TCP rewritten by direction: packets from the capture listener back to the program, packets the program sends; UDP 53 dispatched to fake DNS, other UDP answered with ICMP), NAT table sweep |
 | `accept.rs` | After the capture listener's accept: the accept loop and relay slots (shared with host port forwarding; over the cap, immediate RST), recovering the target from the NAT table, fake IP reverse lookup and pinning, TCP DNS dispatch, handing off to `relay::route`; each connection being relayed (captured or host-port) has a guard `Relaying` that leaves the `active` count however the connection ends; captured connections also close their NAT table entry (host port forwarding connections have no entry) |
 | `state.rs` | Shared state `Shared` (see [4.4](#44-shared-state-and-threads)), the cap on concurrent relays `MAX_RELAYS`, stats counters (`Stats`); on SIGUSR1 prints totals, rates and per-proxy-node stats |
 | `nat.rs` | NAT table: key allocation and reclaim, entry state machine, expiry queue, batched sweep |
 | `packet.rs` | IPv4 / TCP / UDP header parsing, address rewriting and incremental checksums; builds RSTs, UDP replies, ICMP port unreachable |
-| `hostports.rs` | At startup scans the host's listeners on loopback and wildcard addresses (`/proc/net/tcp`, `tcp6`) and works out the addresses to open inside the namespace (the listeners are bound by the setup process or the privileged helper); after accept, forwards the connection to the host |
+| `hostports.rs` | Reads the listeners on loopback and wildcard addresses (`/proc/net/tcp`, `tcp6`) and works out the addresses to open on the other side: scans the host once at startup (those listeners are bound by the setup process or the privileged helper), then used by `portwatch.rs` at intervals; after accept, forwards the connection to the host, or (`program_ports_forward`) to the program's port |
+| `agent.rs` | Port agent: the small process `port-agent` that stays in the namespace, creates listeners or sockets on request and hands them to proxytun with SCM_RIGHTS |
+| `portwatch.rs` | Every `ports_scan_interval_ms` reads the host's listeners, and the namespace's too with `program_ports_forward` (off by default), and adds and removes port forwards in the matching direction, leaving out the listeners proxytun opened itself |
 | `witness.rs` | Witness process: double-fork, renamed to `signal-witness`, blocks INT/QUIT/TERM, answers "which signals are pending" over a pipe |
 | `doctor.rs` | `--doctor`: when the config cannot be read or has errors, records one FAIL and still checks the host with default settings; builds a namespace once along the real path and runs `true` in it; reports architecture, kernel version, TUN, mode (when user namespaces are unavailable, whether sudo mode works), Yama, host ports, each proxy (probed with `[health] timeout_ms`) |
-| `procfs.rs` | Parses the parent, process group and session from `/proc/<pid>/stat` (counting from the last `)`, so a program name with spaces and parentheses does not shift the fields) and the kernel version number; used by signal forwarding, the sudo helper (checking the caller, joining the process group), mount propagation, and the self-check |
-| `sys.rs` | Thin libc wrappers shared by several modules: close-on-exec pipes (sudo helper, witness process), building a `sigset_t` from a list of signals (signals, witness process, the setup process restoring the mask before exec), a bounded wait for an fd to become readable, `readable_within` (the control channel's `recv_setup`, the sudo helper) |
+| `procfs.rs` | Parses the parent, process group and session from `/proc/<pid>/stat` (counting from the last `)`, so a program name with spaces and parentheses does not shift the fields), a process's children, and the kernel version number; used by signal forwarding, the sudo helper (checking the caller, joining the process group), mount propagation, winding down the port agent, and the self-check |
+| `sys.rs` | Thin libc wrappers shared by several modules: close-on-exec pipes (sudo helper, witness process), building a `sigset_t` from a list of signals (signals, witness process, the setup process restoring the mask before exec), a bounded wait for an fd to become readable, `readable_within` (the control channel's `recv_setup`, the sudo helper, the port agent) |
 
 ### 4.3 `crates/proxytun-core` modules
 
@@ -159,6 +177,7 @@ The parts of the proxytun process share state through one `Shared` struct (`stat
 |---|---|
 | Main thread | After startup only does `waitpid(-1)`, waiting for the program's whole process tree to end |
 | `tun` thread | Blocking reads from the TUN, writes back the forwarded TCP packets; the data plane's bottleneck, see [PERFORMANCE.md](../PERFORMANCE_en.md). DNS answers and RSTs sent by the sweep are written to the TUN directly by tokio threads |
-| tokio worker threads | Relay, host port forwarding, DNS, health probes, sweep, signals |
-| tokio blocking thread pool | `getaddrinfo` on domain names for direct rules, asking the witness process; at most 64 threads (all count against the user's process quota) |
+| tokio worker threads | Relay, port forwarding, port watch, DNS, health probes, sweep, signals |
+| tokio blocking thread pool | `getaddrinfo` on domain names for direct rules, asking the witness process, reading listeners, opening listeners, asking the port agent for sockets; at most 64 threads (all count against the user's process quota) |
 | Witness process | A separate small process in the same process group as proxytun (section 6) |
+| Port agent | A small process in the namespace, `port-agent`, in a session of its own; makes listeners or sockets when proxytun asks, moves no data (section 6) |

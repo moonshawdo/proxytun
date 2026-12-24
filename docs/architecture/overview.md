@@ -35,6 +35,7 @@ flowchart LR
         LIS["捕获监听 socket"]
         HPL["主机端口的监听 socket<br/>127.x.x.x:P / [::1]:P"]
         RCF["/etc/resolv.conf<br/>(bind mount, 指向 .53)"]
+        AGT["端口代理 port-agent<br/>按需创建监听 / socket"]
         PROG --> KNS
         KNS <--> LIS
         KNS <--> HPL
@@ -45,7 +46,8 @@ flowchart LR
         TUNT["tun 线程<br/>读 TUN, 地址改写, 派发 DNS"]
         subgraph RT["tokio 运行时"]
             RLY["中继 accept 循环 + 每连接任务"]
-            HPF["主机端口转发"]
+            HPF["端口转发"]
+            PW["端口监视<br/>每 ports_scan_interval_ms 一次"]
             DNS["假 DNS 应答 / 转发"]
             SWP["改写表清扫"]
             HC["健康探测"]
@@ -75,6 +77,8 @@ flowchart LR
     RLY --> LIVE
     RLY -- "域名保留的握手 + 拷贝" --> UP
     HPF --> HOSTSVC
+    PW -- "要监听 socket" --> AGT
+    PW -- "增减" --> HPF
     HPF --> LIVE
     DNS -. "应答直接写 tun0 fd" .-> KNS
     SWP -. "RST 直接写 tun0 fd" .-> KNS
@@ -92,5 +96,6 @@ flowchart LR
   规则与代理组(`RwLock`,热加载时整体替换)、统计计数(原子量)。
 - **启动完成后，主线程只做一件事**:作为 subreaper 等程序的整棵进程树结束，然后以程序的退出方式结束自己(第 6 节)。
 - **准备进程 / 特权助手只在启动时存在。** 它们建好命名空间、把 TUN 和监听 socket 的 fd 交给 proxytun,随后 exec 成程序(或退出),
-  之后整棵树里没有 root 进程(第 5 节)。
+  之后整棵树里没有 root 进程(第 5 节)。留下来的只有端口代理 `port-agent`:命名空间里以用户身份运行的小进程，替 proxytun 在里面创建 socket;
+  两个方向的端口转发都关闭时它随即退出(第 6 节)。
 - **proxytun 退出时 TUN 随之消失**,程序只剩回环，不会绕过代理直连。

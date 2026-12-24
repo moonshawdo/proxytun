@@ -12,7 +12,7 @@ This document gives proxytun's benchmark method, results and analysis. The bench
   TUN checksum offload was tried: only about 10% faster, not merged (4.8).
 - **Connection setup**: each new connection costs about **0.5 ms** more than the client doing the SOCKS5 handshake itself.
 - **Fake DNS**: about 4500 sequential queries per second (about 0.22 ms per round trip).
-- **Startup**: `proxytun -- true` takes about 90 ms (creating the namespace, the TUN and the witness process).
+- **Startup**: `proxytun -- true` takes about 90 ms (creating the namespace, the TUN, the witness process and the port agent).
 
 ## 1. Test environment
 
@@ -122,7 +122,7 @@ and two log lines per connection at the default info level. Connections are domi
 - The tun thread forwards TCP packets without allocating or copying: packet parsing, address rewriting and the incremental checksum are all done in place on the read buffer; a new connection's SYN allocates only when the NAT table grows,
   and replying with RST or ICMP and dispatching DNS queries also allocate.
 - An ordinary data packet does a single NAT table lookup; only the program's SYN (creating an entry), the listener side's SYN-ACK and an RST from either side change an entry.
-- System files are read only at startup or on a signal; rule matching lowercases once per connection, and suffix matching does not allocate.
+- No system file is read while forwarding data or setting up connections: only at startup, on a signal, while winding down after the program has exited, and when port forwarding reads the listeners every `ports_scan_interval_ms` (2 seconds by default), not on the tun thread; rule matching lowercases once per connection, and suffix matching does not allocate.
 - Warnings that would repeat at packet rate (table full, fds exhausted) are rate-limited to one per 10 seconds.
 
 ### 4.8 The checksum offload experiment

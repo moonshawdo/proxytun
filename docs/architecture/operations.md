@@ -64,7 +64,7 @@ stateDiagram-v2
 ### 8.1 热加载
 
 `kill -HUP <proxytun pid>` 重新读配置(含 `--proxy` / `PROXYTUN_PROXY` 的覆盖),校验通过后整体替换规则与代理组，并按新的 `[health]` 重启健康探测;
-各代理的健康状态和统计从头开始。已经建立的连接不受影响。`fake_ip_range`、`upstream_dns`、主机端口转发需要重启。
+各代理的健康状态和统计从头开始。已经建立的连接不受影响。`fake_ip_range`、`upstream_dns`、端口转发的设置需要重启。
 配置有错则保留旧配置，日志里有 `reload failed`。
 
 ### 8.2 统计
@@ -90,7 +90,8 @@ stateDiagram-v2
 | 资源 | 上限 | 耗尽时 |
 |---|---|---|
 | proxytun 的打开文件数 | 启动程序后把软上限提到 min(硬上限, `fs.nr_open`);程序拿到的仍是原值 | 见下面两行 |
-| 同时中继的连接 | 8192;两个 fd 一条，先留出 64 + 主机端口数 + 256 + 32 个 fd(最多留一半),fd 上限低时更少(启动时 warn) | 新连接立即 RST(`relays_refused`),程序马上失败 |
+| 同时中继的连接 | 8192;两个 fd 一条，先留出 64 + 主机端口数 + 64(之后新开的端口)+ 256 + 32 个 fd(最多留一半),fd 上限低时更少(启动时 warn) | 新连接立即 RST(`relays_refused`),程序马上失败 |
+| 端口转发 | 每个方向 250 个地址 | 超出的端口不转发，记 warn |
 | 地址改写表 | 约 103 万条(含关闭后保留 75 秒的),持续约每秒 1.38 万条新连接;满表约 200–280 MB | 新连接的 SYN 立即 RST(ECONNREFUSED,`dropped_table_full`) |
 | 排队等 accept 的连接 | 30 秒 | 向程序发 RST |
 | 同时处理的 DNS 查询 | 1024 | 丢弃(`dropped_dns_busy`),解析器重试 |

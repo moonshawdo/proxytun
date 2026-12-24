@@ -73,9 +73,10 @@ sequenceDiagram
     PT->>S: fork, immediately execv(/proc/self/exe, __proxytun_setup)
     S->>K: unshare(USER | NET | NS), write uid_map / gid_map
     S->>K: bind mount resolv.conf, lo up<br/>create tun0, addresses and MTU, default route<br/>create capture listener, bind host port listeners
-    S-->>PT: SCM_RIGHTS hands back TUN fd, capture listener, host port listeners
+    Note over S: double-fork the port agent port-agent, which stays in the namespace
+    S-->>PT: SCM_RIGHTS hands back TUN fd, capture listener, the port agent's socket, host port listeners
     Note over S: wait for the go-ahead (read control socket)
-    Note over PT: raise own open-file limit, compute relay limit<br/>start tokio: relay, host ports, sweep, health probes, signals<br/>start tun thread
+    Note over PT: raise own open-file limit, compute relay limit<br/>start tokio: relay, host ports, port watch, sweep, health probes, signals<br/>start tun thread
     PT->>S: go-ahead (write 1 byte)
     S->>K: restore signal mask and dispositions, execvp(program), same pid
     Note over PT: main thread waitpid(-1) until the whole process tree has ended

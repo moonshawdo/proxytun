@@ -261,9 +261,14 @@ pub fn setup_main(args: &[OsString]) -> ! {
             std::process::exit(126);
         }
     };
-    if send_ok(&ctl, &ns, "").is_err() {
+    let Ok((agent, agents)) = crate::agent::socket_pair() else {
+        std::process::exit(126);
+    };
+    crate::agent::start(agents);
+    if send_ok(&ctl, &ns, &agent, "").is_err() {
         std::process::exit(126);
     }
+    drop(agent);
     // Handed over: our copies go, so only proxytun holds the TUN device and
     // the listeners.
     drop(ns);

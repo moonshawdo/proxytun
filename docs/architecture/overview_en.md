@@ -35,6 +35,7 @@ flowchart LR
         LIS["Capture listening socket"]
         HPL["Host port listening sockets<br/>127.x.x.x:P / [::1]:P"]
         RCF["/etc/resolv.conf<br/>(bind mount, points to .53)"]
+        AGT["Port agent port-agent<br/>makes listeners / sockets on request"]
         PROG --> KNS
         KNS <--> LIS
         KNS <--> HPL
@@ -45,7 +46,8 @@ flowchart LR
         TUNT["tun thread<br/>reads TUN, rewrites addresses, dispatches DNS"]
         subgraph RT["tokio runtime"]
             RLY["Relay accept loop + per-connection tasks"]
-            HPF["Host port forwarding"]
+            HPF["Port forwarding"]
+            PW["Port watch<br/>every ports_scan_interval_ms"]
             DNS["Fake DNS answers / forwarding"]
             SWP["NAT table sweep"]
             HC["Health probes"]
@@ -75,6 +77,8 @@ flowchart LR
     RLY --> LIVE
     RLY -- "domain-preserving handshake + copy" --> UP
     HPF --> HOSTSVC
+    PW -- "asks for listeners" --> AGT
+    PW -- "adds, removes" --> HPF
     HPF --> LIVE
     DNS -. "answers written straight to tun0 fd" .-> KNS
     SWP -. "RSTs written straight to tun0 fd" .-> KNS
@@ -92,5 +96,6 @@ Key points:
   rules and proxy groups (`RwLock`, replaced as a whole on hot reload), and stats counters (atomics).
 - **Once startup is done, the main thread does only one thing:** as the subreaper, it waits for the program's whole process tree to finish, then ends itself the same way the program exited (section 6).
 - **The setup process / privileged helper exists only during startup.** It creates the namespaces, hands the fds of the TUN device and listening sockets to proxytun, then execs into the program (or exits);
-  after that there is no root process anywhere in the tree (section 5).
+  after that there is no root process anywhere in the tree (section 5). All that stays is the port agent, `port-agent`: a small process in the namespace, run as the user, that makes sockets there for proxytun;
+  with port forwarding off in both directions it quits at once (section 6).
 - **When proxytun exits, the TUN device goes with it**; the program is left with only loopback and never bypasses the proxy to connect directly.

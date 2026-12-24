@@ -96,14 +96,31 @@ pub struct Config {
     #[serde(default = "default_sniff_timeout")]
     pub sniff_timeout_ms: u64,
 
-    /// Forward the host's loopback TCP listeners, as found at start-up, into
-    /// the namespace's own loopback (which is otherwise empty). Default true.
+    /// Forward the host's loopback TCP listeners, those opened while the
+    /// program runs included, into the namespace's own loopback (which is
+    /// otherwise empty). Default true.
     #[serde(default = "yes")]
     pub host_ports_forward: bool,
 
     /// Ports never forwarded: the program wants to listen on them itself.
     #[serde(default)]
     pub host_ports_exclude: Vec<u16>,
+
+    /// Open the ports the program listens on on the host's loopback, never on
+    /// an outward address. Default false: any user of the host could then
+    /// connect to them.
+    #[serde(default)]
+    pub program_ports_forward: bool,
+
+    /// Ports of the program's never opened on the host.
+    #[serde(default)]
+    pub program_ports_exclude: Vec<u16>,
+
+    /// How often to look for ports opened or closed since, for both of the
+    /// above: a new port is reachable after this long at most. Each look
+    /// costs a few milliseconds of CPU at most. Default 2000.
+    #[serde(default = "default_ports_scan_interval")]
+    pub ports_scan_interval_ms: u64,
 
     /// The program's own connections to one of the [[proxies]] (same ip and
     /// port: its own proxy setting, `curl -x`) go direct instead of through
@@ -186,6 +203,9 @@ fn default_connect_timeout() -> u64 {
 }
 fn default_handshake_timeout() -> u64 {
     10_000
+}
+fn default_ports_scan_interval() -> u64 {
+    2000
 }
 fn yes() -> bool {
     true
@@ -500,6 +520,10 @@ impl Config {
         if self.handshake_timeout_ms < 100 || self.handshake_timeout_ms > 60_000 {
             bail!("handshake_timeout_ms must be between 100 and 60000");
         }
+        // Shorter, and looking for ports would keep a CPU busy.
+        if self.ports_scan_interval_ms < 100 || self.ports_scan_interval_ms > 60_000 {
+            bail!("ports_scan_interval_ms must be between 100 and 60000");
+        }
         // IPv4 only: the namespace has no IPv6 route, and AAAA queries get an empty answer.
         let net: Ipv4Net = self
             .fake_ip_range
@@ -592,6 +616,9 @@ mod tests {
         assert!(c.host_ports_forward);
         assert!(c.direct_to_proxies);
         assert!(c.host_ports_exclude.is_empty());
+        assert!(!c.program_ports_forward, "opening ports on the host is opt-in");
+        assert!(c.program_ports_exclude.is_empty());
+        assert_eq!(c.ports_scan_interval_ms, 2000);
         assert!(c.sniff);
         assert_eq!(c.sniff_ports, vec![80, 443, 8443]);
         assert_eq!(c.sniff_timeout_ms, 300);
@@ -600,13 +627,13 @@ mod tests {
     }
 
     #[test]
-    fn connect_and_handshake_timeouts_parse_and_stay_within_their_range() {
+    fn timeouts_and_the_scan_interval_parse_and_stay_within_their_range() {
         let c = Config::parse(&format!(
             "connect_timeout_ms = 1500\nhandshake_timeout_ms = 2500\n{MINIMAL}"
         ))
         .unwrap();
         assert_eq!((c.connect_timeout_ms, c.handshake_timeout_ms), (1500, 2500));
-        for key in ["connect_timeout_ms", "handshake_timeout_ms"] {
+        for key in ["connect_timeout_ms", "handshake_timeout_ms", "ports_scan_interval_ms"] {
             for ok in [100, 60_000] {
                 assert!(
                     Config::parse(&format!("{key} = {ok}\n{MINIMAL}")).is_ok(),
@@ -840,6 +867,9 @@ mod tests {
         let c = Config::parse(&format!("{}\n{MINIMAL}", line("handshake_timeout_ms"))).unwrap();
         assert!(c.ignored_keys.is_empty(), "{:?}", c.ignored_keys);
         assert_eq!(c.handshake_timeout_ms, default.handshake_timeout_ms);
+        let c = Config::parse(&format!("{}\n{MINIMAL}", line("ports_scan_interval_ms"))).unwrap();
+        assert!(c.ignored_keys.is_empty(), "{:?}", c.ignored_keys);
+        assert_eq!(c.ports_scan_interval_ms, default.ports_scan_interval_ms);
         let c = Config::parse(&format!("{MINIMAL}\n[health]\n{}", line("timeout_ms"))).unwrap();
         assert!(c.ignored_keys.is_empty(), "{:?}", c.ignored_keys);
         assert_eq!(c.health.timeout_ms, default.health.timeout_ms);

@@ -37,11 +37,20 @@ pub fn readable_within(fd: &impl AsRawFd, within: Duration) -> bool {
         events: libc::POLLIN,
         revents: 0,
     };
-    let ms = within.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
-    // 1: ready (data, or POLLHUP at its end); 0, a timeout, and -1, an error
-    // (EINTR included), both count as nothing.
-    // SAFETY: plain syscall on a local pollfd.
-    unsafe { libc::poll(&mut p, 1, ms) == 1 }
+    let start = std::time::Instant::now();
+    loop {
+        let left = within.saturating_sub(start.elapsed());
+        // Rounded up: never back before the time is over.
+        let ms = left.as_nanos().div_ceil(1_000_000).min(libc::c_int::MAX as u128) as libc::c_int;
+        // SAFETY: plain syscall on a local pollfd.
+        match unsafe { libc::poll(&mut p, 1, ms) } {
+            // A signal handled by this thread says nothing about the peer.
+            -1 if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) => {}
+            // 1: ready (data, or POLLHUP at its end); 0, a timeout, and -1, any
+            // other error, both count as nothing.
+            n => return n == 1,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -60,5 +69,33 @@ mod tests {
         let (r, w) = pipe().unwrap();
         drop(w);
         assert!(readable_within(&r, Duration::from_secs(5)), "the writer gone: EOF");
+    }
+
+    #[test]
+    fn a_signal_does_not_cut_the_wait_short() {
+        extern "C" fn nothing(_: libc::c_int) {}
+        // SAFETY: a handler that does nothing, for a signal no other test uses.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = nothing as extern "C" fn(libc::c_int) as usize;
+            assert_eq!(libc::sigaction(libc::SIGWINCH, &sa, std::ptr::null_mut()), 0);
+        }
+        let (r, w) = pipe().unwrap();
+        // SAFETY: plain syscall.
+        let waiting = unsafe { libc::pthread_self() };
+        let t = std::thread::spawn(move || {
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(50));
+                // SAFETY: the test thread is still waiting below, or about to join us.
+                unsafe { libc::pthread_kill(waiting, libc::SIGWINCH) };
+            }
+            // SAFETY: plain write of one byte to our own pipe.
+            unsafe { libc::write(w.as_raw_fd(), b"x".as_ptr().cast(), 1) };
+        });
+        assert!(
+            readable_within(&r, Duration::from_secs(10)),
+            "the byte after the signals"
+        );
+        t.join().unwrap();
     }
 }

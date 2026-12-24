@@ -21,9 +21,10 @@ The program runs in an **anonymous network namespace** whose only exit is a TUN 
 
 ```
 proxytun (host namespace, ordinary user)
-  ├─ holds: TUN fd, the listening socket inside the namespace, the host port forwarding listening sockets
+  ├─ holds: TUN fd, the listening socket inside the namespace, the port forwarding listening sockets, the port agent's socket
   ├─ TCP on the TUN: address rewriting in user space -> handed to the listening socket in the namespace (kernel TCP stack) -> relay -> proxy / direct / drop
   ├─ UDP on the TUN: port 53 -> fake-ip DNS; everything else -> ICMP port unreachable
+  ├─ the port agent `port-agent` (inside the namespace, as the original user): makes sockets there on request (see "Ports opened while running" in section 4)
   └─ the program (inside the namespace, as the original user) and all its child processes
 ```
 
@@ -122,14 +123,14 @@ The TUN has no persist flag, so the kernel deletes it when the fd is closed; the
   The extra cost per connection is about 0.5 ms (compared with the client doing the SOCKS5 handshake itself; see [PERFORMANCE.md](PERFORMANCE_en.md)).
 - Relay buffers are 64 KiB per direction (each connection takes 128 KiB as soon as it is established). Measured with a 3 GB download through the TUN: 64 KiB about 990 MB/s, 32 KiB about 915 (−8%),
   16 KiB about 750 (−24%), 8 KiB about 545 (−45%); by the criterion "throughput drops by no more than 5%" they are not reduced.
-- When a relay ends with an error (dial failure, an RST from one end, a read/write error), both ends are closed with RST (host port forwarding likewise): with a FIN, a program whose download was cut short would read a clean EOF,
+- When a relay ends with an error (dial failure, an RST from one end, a read/write error), both ends are closed with RST (port forwarding likewise): with a FIN, a program whose download was cut short would read a clean EOF,
   and protocols that end on EOF (HTTP/1.0 without a length, nc) would take the truncated data as complete; a dial failure would look like "connected, then an empty reply"; an upload the program aborted would also look like a normal end on the target's side.
-- Outbound connects (to a proxy, direct, host port forwarding) wait at most `connect_timeout_ms` (default 10 seconds, hot-reloadable); on timeout an RST is sent to the program as in the previous item.
+- Outbound connects (to a proxy, direct, port forwarding in either direction) wait at most `connect_timeout_ms` (default 10 seconds, hot-reloadable); on timeout an RST is sent to the program as in the previous item.
   Every wait on an upstream proxy defaults to 10 seconds, and all are configurable: the connect `connect_timeout_ms`, each of the two handshake phases `handshake_timeout_ms`,
   health probes `[health] timeout_ms`. An upstream proxy's own timeouts may be long, and waiting too briefly would declare a slow but healthy proxy dead.
   Without a timeout, when the peer drops the SYN (a stuck service, a full accept queue, a firewall dropping packets) the kernel keeps retrying for about 2 minutes, holding a relay slot the whole time.
   It covers only the connect step: once connected, the relay copy has no timeout at all and never cuts a connection however long it is idle (ssh, websocket, long-lived database connections); dead links are found by the keepalive in the next item.
-- Outbound connections enable TCP keepalive (probes start after 60 seconds idle, one every 15 seconds, failure after 4 unanswered): the program's own keepalives are answered by the listening side in the namespace
+- Outbound connections to a proxy or direct enable TCP keepalive (probes start after 60 seconds idle, one every 15 seconds, failure after 4 unanswered): the program's own keepalives are answered by the listening side in the namespace
   and never reach the real path; without this, an idle long-lived connection through a remote proxy or direct would never notice that the path broke (NAT state cleared, peer lost power),
   and the relay slot and NAT table entry would stay occupied, and the fake IP pinned, forever. An idle dead link is detected in about 2 minutes, the relay ends with an error, and an RST is sent to the program as in the item above on relays that end with an error;
   a dead link with data that cannot be sent ends on the kernel's own retransmission timeout (about 15 minutes). `TCP_USER_TIMEOUT` is not set: it would also abort healthy transfers where the peer has merely paused reading (zero window).
@@ -165,9 +166,9 @@ The TUN has no persist flag, so the kernel deletes it when the fd is closed; the
 
 - Open files: after starting the program, proxytun raises its own soft limit to min(hard limit, `fs.nr_open`) (when the hard limit is above `nr_open`, every setrlimit fails,
   so the hard limit is lowered along with it); the program still gets the original values. A failure is logged at warn; the actual limit is logged at info at startup.
-- Concurrently relayed connections (TUN-captured and host port forwarding combined) are capped at 8192: each holds two fixed 64 KiB buffers, about 1 GiB of buffers at full load.
-  The actual cap depends on the open-files limit: two fds per connection, after first reserving enough for everything else (a fixed 64 + the number of host ports actually forwarded + 256 for DNS forwarding + 32 for name lookups,
-  but at most half the limit is reserved); when it is below 8192, a warn is logged at startup. With CentOS 7's default hard limit of 4096 it is about 1870. Connections beyond the cap are closed with RST immediately
+- Concurrently relayed connections (TUN-captured and port forwarding combined) are capped at 8192: each holds two fixed 64 KiB buffers, about 1 GiB of buffers at full load.
+  The actual cap depends on the open-files limit: two fds per connection, after first reserving enough for everything else (a fixed 64 + the number of host ports forwarded at startup + 64 for ports opened later + 256 for DNS forwarding + 32 for name lookups,
+  but at most half the limit is reserved); when it is below 8192, a warn is logged at startup. With CentOS 7's default hard limit of 4096 it is about 1840. Connections beyond the cap are closed with RST immediately
   (the program fails at once instead of waiting in the accept queue, or hitting EMFILE when dialing), counted in `relays_refused`, with at most one warn per 10 seconds.
   Their NAT table entries end when the TUN thread sees that RST; when the RST is dropped at tun0, the entry stays queued, and the program still gets an RST after 30 seconds.
 - Local resource shortages (EMFILE/ENFILE/ENOBUFS/ENOMEM, EADDRNOTAVAIL from local ephemeral port exhaustion) do not count as proxy failures, neither for connections nor for health probes;
@@ -178,7 +179,7 @@ The TUN has no persist flag, so the kernel deletes it when the fd is closed; the
   without a cap, queries arriving faster than they are handled (resolver retry storms, DNS tunnels) would pile up without bound. Only A queries build the escaped domain name.
 - Name resolution for direct rules (blocking getaddrinfo) is capped at 32 at a time, fewer than the 64 blocking threads: lookups abandoned on timeout do not queue in the thread pool
   and hold up later lookups; beyond the cap the connection fails at once with the reason (at most one warn per 10 seconds).
-- Processes/threads: the tokio blocking thread pool is capped at 64 (default 512). The blocking tasks are getaddrinfo for domain names under direct rules and asking the witness during signal forwarding (at most 1 second each); every thread counts against the user's process quota,
+- Processes/threads: the tokio blocking thread pool is capped at 64 (default 512). The blocking tasks are getaddrinfo for domain names under direct rules, asking the witness during signal forwarding (at most 1 second each) and, for port forwarding, reading the listeners at intervals, opening listeners and asking the port agent for sockets (at most 5 seconds if it does not answer); every thread counts against the user's process quota,
   shared with the program.
 - listen backlog: on kernels before 5.4, `somaxconn` in a new network namespace is 128, which truncates 4096; root and sudo modes raise it to 4096 when creating the namespace,
   and userns mode has no permission to change it, so it stays as is.
@@ -224,7 +225,7 @@ The TUN has no persist flag, so the kernel deletes it when the fd is closed; the
 
 ### The host's local services (loopback)
 
-The namespace's `127.0.0.1` is isolated from the host's. At startup the host's TCP listeners (`/proc/net/tcp`, `tcp6`) are scanned **once** and forwarded into the namespace:
+The namespace's `127.0.0.1` is isolated from the host's. The host's TCP listeners (`/proc/net/tcp`, `tcp6`) are scanned and forwarded into the namespace:
 
 | Listener on the host | Opened in the namespace | Forwarded to on the host |
 |---|---|---|
@@ -235,14 +236,29 @@ The namespace's `127.0.0.1` is isolated from the host's. At startup the host's T
 
 - For `[::]:P` both addresses are opened: a dual-stack listener also accepts IPv4 on the host; opening only `[::1]` would make `curl http://127.0.0.1:P` work on the host but not in the namespace.
 - Only TCP is forwarded; port 53 is skipped (DNS must be answered by the fake DNS); listeners are not told apart by owner.
-- At most 250 at a time (one SCM_RIGHTS message carries at most 253 fds, and the TUN and the capture listener come on top); those beyond are listed in a warn.
-- The listening sockets are all created at once when the namespace is created; listeners added on the host later are not handled; restart the program when needed.
+- At most 250 per direction (one SCM_RIGHTS message carries at most 253 fds, and the TUN, the capture listener and the port agent's socket come on top); those beyond at startup are all listed in a warn, later ones get a single warn naming the first.
+- Sockets for ports listening at startup are created with the namespace; after that the listeners are read every `ports_scan_interval_ms` (2 seconds by default) and forwards added and removed (below); only the side of a direction that is on is read.
 - `host_ports_forward = true` (default) / `--no-host-ports` switch the whole feature on/off; `host_ports_exclude = [...]` excludes individual ports (for when the program itself wants to listen on the same port number).
-- At startup the forwarded ports are listed at info level.
+- The forwarded ports are logged at info level, at startup and on every change.
+
+**Ports opened while running** (`agent.rs`, `portwatch.rs`)
+
+- A socket belongs to the network namespace it was created in; proxytun is on the host's side and, in sudo mode, has no right to go back in. So before the program is exec'd, a small process is forked that stays in the namespace
+  (the port agent, named `port-agent`): it creates listeners or unconnected sockets on request and hands them back with SCM_RIGHTS. No data passes through it.
+- It runs as the user, keeps only `CAP_NET_BIND_SERVICE` (in sudo mode no capability at all, so low ports opened after startup cannot be forwarded), is non-dumpable and holds none of the program's fds.
+- It is double-forked, so the program sees no extra child; reparented to proxytun, it is ended once proxytun sees no other child, so "waiting for the whole tree" still works. The agent itself need not be seen in `/proc`: under `hidepid` it is hidden, being non-dumpable, and waiting for it to show up would mean never exiting.
+- The namespace's listeners come from `/proc/net/tcp` and `tcp6` as it opened them inside: proxytun gets the fds and reads them from the start each time. The kernel lists listeners before connections, so reading stops at the first connection and stays fast on a host with many.
+- The other direction (`program_ports_forward`, off by default, since any user of the host can then connect to the program's ports): ports the program listens on are opened on the host's loopback by the same mapping; after accept, the connection goes in through a socket from the port agent.
+- Each side's table includes the listeners proxytun opened there for the other; they must be left out, or ports would be forwarded back and forth: both tables are read before anything changes, and a closed listener is known to be gone before the next reading.
+- With services of the same port number on both sides, a port belongs to whoever has it: before opening, the other side is checked for somebody else's listener (on any loopback address); if there is one the port is left alone until it has been free for 10 seconds (`FREE_FOR`), or it would be taken while their service restarts.
+- The port of an upstream proxy on loopback is not opened for the program (`ProxyPorts`): it could otherwise take that port while the proxy is down, and proxytun would send it the password. Opening a port and a reload that changes the proxies check each other under one lock; on a conflict the reload is refused.
+- "Closed" is confirmed by a second reading: a long table is returned in several parts, and a change in between can hide a line. In sudo mode listeners below 1024 are not closed, as the port agent could not bind them again.
+- Should the port agent die, the next check notices (its socket is at its end), warns, and closes the program's ports on the host.
+- Polling rather than eBPF, ptrace or seccomp notifications: it works on kernel 3.10 and without privileges, and leaves debuggers alone; the price is a delay of up to one check interval.
 
 ## 5. Runtime behavior
 
-- proxytun is a subreaper and exits only after the whole process tree has ended; the exit status is passed through. When the program is killed by a signal, proxytun shuts down core, restores the default disposition and sends itself the same signal
+- proxytun is a subreaper and exits only after the whole process tree has ended; the exit status is passed through. When the program is killed by a signal, proxytun turns off its own core dump, restores the default disposition and sends itself the same signal
   (as `timeout`, sudo and strace do): bash's "wait and cooperative exit" only stops a loop when the child is WIFSIGNALED, and when systemd stops a service, `128+15` would be recorded as a failure.
   When proxytun itself exits because of a signal (Ctrl+C after the program has exited, a second SIGTERM, however long after the first), it likewise ends with that signal.
 - Ctrl+C goes to the program; TERM/INT/QUIT sent only to proxytun are forwarded to the program, while those sent to the whole process group are not duplicated; SIGHUP hot-reloads; SIGUSR1 prints stats.
@@ -261,15 +277,15 @@ The namespace's `127.0.0.1` is isolated from the host's. At startup the host's T
   `SI_KERNEL` signals from the terminal work the same way: not forwarded while the program is still in this process group, forwarded when it is not; when the program is in a group of its own (it is the group leader), they are forwarded to its whole process group,
   so the processes in its pipeline receive them too, the same as the terminal would have done. Group-wide signals sent by a process are forwarded to the program itself only: when systemd stops a service, it sends to each process in the cgroup one by one,
   so the processes in the pipeline already have one each.
-- Known cases that cannot be told apart (documented in the README): when the program is not in this process group, per-process sending (systemd, `kill -1`, `pkill -u`) makes it receive two copies;
+- Known cases that cannot be told apart (documented in [ARCHITECTURE section 6](architecture/lifecycle_en.md)): when the program is not in this process group, per-process sending (systemd, `kill -1`, `pkill -u`) makes it receive two copies;
   with two SIGTERMs within 50 ms, the second makes proxytun exit immediately, and the program may have received none; two group-wide signals of the same kind within 50 ms cause one extra forward
   (the witness records only "whether", not how many times); signals received in the first few milliseconds of startup (before these three signals are blocked) end proxytun under the default disposition; group-wide signals (Ctrl+C on the terminal, or one sent by a process to the whole group after the witness has started) received after that but before the program is forked
   (reading the config, scanning host ports) are not forwarded: the program does not exist yet at that point, but is treated as having received them.
 - Signals the caller ignored at startup (`nohup`, `cmd &`) stay ignored in the program: dispositions survive both execs, and proxytun installs its own handlers only after the fork.
   SIGPIPE is the exception: the Rust runtime sets it to ignored before `main`, so an ELF constructor (`.init_array`, which runs before the runtime) records the disposition at the start of the process image;
   in userns mode the setup process sets the caller's disposition back before the re-exec, so its own constructor can read it; in sudo mode it is passed to the helper with the request.
-- If proxytun exits abnormally (`kill -9`, a crash): **the program is not killed**. The TUN disappears when its fd is closed, leaving the program with only loopback, i.e. cut off from the network; it does not bypass the proxy and connect directly. The logs and docs say so.
-- What hot reload covers is in the "Takes effect after" column of the [CONFIG.md quick reference](CONFIG_en.md#1-quick-reference); host port forwarding, the address plan, `fake_ip_range` and `upstream_dns` need a restart.
+- If proxytun exits abnormally (`kill -9`, a crash): **the program is not killed**. The TUN disappears when its fd is closed, leaving the program with only loopback, i.e. cut off from the network; it does not bypass the proxy and connect directly. The docs say so.
+- What hot reload covers is in the "Takes effect after" column of the [CONFIG.md quick reference](CONFIG_en.md#1-quick-reference); the port forwarding settings, the address plan, `fake_ip_range` and `upstream_dns` need a restart.
 - Credential protection: `PROXYTUN_PROXY` is removed from the program's environment (the original value zeroed in place), and proxytun is made non-dumpable; `--proxy` carrying a password triggers a warn.
   `--doctor` does the same.
 - `--proxy` / `PROXYTUN_PROXY`: with an override, the config file is first parsed without validation and validated after the override is applied, so the config file may be missing, or may contain only rules and no proxies
@@ -300,7 +316,7 @@ The namespace's `127.0.0.1` is isolated from the host's. At startup the host's T
     SOCKS5 0x01 (general failure), 0x02 (not allowed by ruleset) and unknown codes, as well as HTTP 403, 500, 503 and the like, may come from the proxy's own upstream or access control:
     retry with another member; not counted as a failure, and since the proxy answered, a success is recorded.
     SOCKS5 0x07/0x08 (command or address type not supported) and HTTP 405/407 (CONNECT not supported, authentication failed) are this proxy's own problem: counted against health, retry with another member.
-    When the proxy returned not a single byte (request timeout) or was never asked at all (a target no request can be built for: empty domain name, overlong domain name, failing before the proxy is even connected to), no success is recorded,
+    When the proxy returned not a single byte (request timeout) or was never asked at all (a target no SOCKS5 request can be built for: empty domain name, overlong domain name, failing before the proxy is even connected to), no success is recorded,
     otherwise the failure count would be reset and a node just marked DOWN would be brought back. The root domain `.` gets no fake IP.
   - The SOCKS5 greeting and request phases are timed separately, so a slow greeting does not get a request-phase timeout blamed on the target.
   - Local ephemeral port exhaustion is per destination address, and another proxy often still has ports, so on EADDRNOTAVAIL the connection is retried with another member (still not counted against health).
@@ -313,11 +329,11 @@ The namespace's `127.0.0.1` is isolated from the host's. At startup the host's T
 ## 7. Command line and configuration
 
 - Command line: `proxytun [options] program args...` (`--` optional), `-c` (default `proxytun.toml`), `--proxy`, `-q`, `-v`/`-vv`,
-  `--log-level`, `--log-file`, `--doctor`; in addition `--no-sudo`, `--no-host-ports`. Environment variables `PROXYTUN_PROXY`, `PROXYTUN_LOG`.
+  `--log-level`, `--log-file`, `--doctor`; in addition `--no-sudo`, `--no-host-ports`, `--no-program-ports`. Environment variables `PROXYTUN_PROXY`, `PROXYTUN_LOG`.
   Arguments after the program name are passed to the program unchanged; arguments and environment variables are passed as bytes (UTF-8 not required).
 - Config keys proxytun does not know (usually typos) get a warn at startup and are ignored rather than refused. The last /24 of `fake_ip_range`
   is kept for the namespace's own addresses, so the prefix is limited to /8–/22;
-  the error says why. The example `proxytun.toml` contains only the required `[[proxies]]`; everything else is given in comments with its default value.
+  the error says why. The example `proxytun.toml` contains only the required `[[proxies]]`; the other main keys are given in comments (default or example), and every key is in CONFIG_en.md.
 - `--doctor`: reports which mode will be used (userns / sudo / root). Rather than guessing from sysctls, it creates the namespaces once along the real run path and runs `true` as the program to completion;
   when userns is unavailable it gives the reason and lists the relevant sysctls (`max_user_namespaces`, `unprivileged_userns_clone`, AppArmor restrictions),
   and reports the sudo a run would use (the first `sudo` on PATH that is owned by root and has the setuid bit) without invoking it; it also checks `/dev/net/tun`, Yama (the scope of `gdb -p`), the host ports that will be forwarded, and every proxy (SOCKS5/HTTP probe).

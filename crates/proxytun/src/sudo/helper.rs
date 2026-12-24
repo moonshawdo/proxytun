@@ -287,6 +287,11 @@ fn helper(args: &[OsString]) -> Result<()> {
     // The program side's report: the request it read, or why it read none
     // (see `read_report`).
     let (from_program, to_parent) = crate::sys::pipe()?;
+    // The port agent's socket: its end goes with the program side, which
+    // starts it as the user. Ours is not closed by us (see `ctl`): the agent
+    // is a process of the user's.
+    let (agent, agents) = crate::agent::socket_pair()?;
+    let agent = ManuallyDrop::new(agent);
     // SAFETY: we are single-threaded.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
@@ -294,7 +299,14 @@ fn helper(args: &[OsString]) -> Result<()> {
     }
     if pid == 0 {
         drop((left, from_program));
-        let why = become_program(&who, &limits, detach, &ctl, to_parent);
+        let why = become_program(
+            &who,
+            &limits,
+            detach,
+            (ManuallyDrop::into_inner(agent), agents),
+            &ctl,
+            to_parent,
+        );
         // Only reached on failure; stderr is the user's by now, or ours.
         // Empty: the parent got the reason, and says it.
         if !why.is_empty() {
@@ -305,7 +317,7 @@ fn helper(args: &[OsString]) -> Result<()> {
         // buffered output).
         unsafe { libc::_exit(126) };
     }
-    drop((detach, to_parent)); // EOF should the program side die
+    drop((detach, to_parent, agents)); // EOF should the program side die
 
     // From here on, any failure must also end the program side (below).
     let served = (|| -> Result<()> {
@@ -343,7 +355,7 @@ fn helper(args: &[OsString]) -> Result<()> {
         let joined = unsafe { libc::setpgid(pid, req.pgrp) } == 0 || crate::procfs::pgrp_of(pid) == Some(req.pgrp);
         // Parsed by `client::spawn`.
         let report = format!("pid={pid} pgrp={}", if joined { "joined" } else { "alone" });
-        send_ok(&ctl, &ns, &report)
+        send_ok(&ctl, &ns, &agent, &report)
     })();
     if served.is_err() {
         // Not waited for: it holds the user's fds, and its exit may block on

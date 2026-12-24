@@ -87,6 +87,7 @@ proxytun 不在用户态实现 TCP。它只改写从 TUN 读到的包的地址�
 | 准备进程 | proxytun fork 后重新 exec 的自己(`__proxytun_setup`),负责建命名空间，之后 exec 成程序 |
 | 特权助手 | sudo 模式下由 sudo 启动的 root 进程(`__proxytun_root_setup`),建好命名空间后立即退出 |
 | 见证进程 | 与 proxytun 同一进程组的小进程(`signal-witness`),帮 proxytun 判断一个信号是不是发给了整个进程组 |
+| 端口代理 | 留在命名空间里的小进程(`port-agent`),按 proxytun 的请求在里面创建 socket |
 | 主机端口转发 | 把主机上监听回环或通配地址(`0.0.0.0`、`[::]`)的 TCP 端口在命名空间的回环地址上开出来，连接转到主机 |
 | LINGER | 地址改写表的条目在连接关闭后保留 75 秒，让两端内核最后的 FIN/ACK 还能被改写 |
 | fail-closed | 代理不可用时连接失败，而不是回落到直连 |

@@ -1,33 +1,40 @@
 //! The namespace's loopback is its own and starts empty, so a program that
 //! talks to a service on the host's 127.0.0.1 (a database, a dev server, a
 //! proxy on 127.0.0.1:7890) would find nothing there. At start-up we read the
-//! host's listening TCP sockets once; the setup process binds the same
+//! host's listening TCP sockets; the setup process binds the same
 //! addresses inside the namespace (while it still may, low ports included),
-//! and we relay each connection to the host, from the host.
+//! and we relay each connection to the host, from the host. Ports opened or
+//! closed later are portwatch.rs's, which uses the same mapping the other way
+//! round for the ports the program listens on.
 //!
 //! Mapping (forwarded address = namespace address = host address dialed):
 //!   127.x.x.x:P -> itself;   0.0.0.0:P -> 127.0.0.1:P;
 //!   [::1]:P -> itself;       [::]:P -> 127.0.0.1:P and [::1]:P (dual-stack).
 //! Port 53 is never forwarded (DNS must reach the fake-ip DNS), nor are ports
-//! the user excluded, nor listeners opened after start-up.
+//! the user excluded.
 
 use crate::accept::{accept_with_slot, Relaying};
+use crate::agent::Agent;
 use crate::state::Shared;
+use anyhow::Result;
 use proxytun_core::net::pump;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tracing::Instrument;
 
 /// The fds of one setup answer must fit in one SCM_RIGHTS message, together
-/// with the TUN device and the capture listener.
+/// with the TUN device, the capture listener and the port agent's socket.
 pub const MAX_FORWARDS: usize = 250;
-const _: () = assert!(2 + MAX_FORWARDS <= crate::ctl::SCM_MAX_FDS);
+const _: () = assert!(3 + MAX_FORWARDS <= crate::ctl::SCM_MAX_FDS);
 
 /// TCP_LISTEN as the `st` column of /proc/net/tcp shows it (hex).
 const LISTEN: &str = "0A";
+/// TCP_SYN_RECV: before Linux 4.4 half-open connections are listed among the
+/// listeners they came in on.
+const SYN_RECV: &str = "03";
 
 /// Listening sockets in /proc/net/tcp (`v6` false) or tcp6 format.
 pub fn listening(table: &str, v6: bool) -> Vec<SocketAddr> {
@@ -59,6 +66,39 @@ pub fn listening(table: &str, v6: bool) -> Vec<SocketAddr> {
             Some(SocketAddr::new(ip, port))
         })
         .collect()
+}
+
+/// The listening sockets of an open table. The kernel lists them first and
+/// every connection after: reading ends there, so that a host with a hundred
+/// thousand connections does not have them all printed each time.
+pub fn read_listeners(table: &mut impl std::io::Read, v6: bool) -> std::io::Result<Vec<SocketAddr>> {
+    use std::io::BufRead;
+    let mut text = String::new();
+    let mut lines = std::io::BufReader::new(table);
+    loop {
+        let from = text.len();
+        if lines.read_line(&mut text)? == 0 {
+            break;
+        }
+        // The header's 4th word is no state: kept, as `listening` skips it.
+        let state = text[from..].split_whitespace().nth(3).unwrap_or_default();
+        if from > 0 && state != LISTEN && state != SYN_RECV {
+            break;
+        }
+    }
+    Ok(listening(&text, v6))
+}
+
+/// The host's listening sockets now.
+pub fn host_listeners() -> std::io::Result<Vec<SocketAddr>> {
+    let mut found = read_listeners(&mut std::fs::File::open("/proc/net/tcp")?, false)?;
+    match std::fs::File::open("/proc/net/tcp6") {
+        Ok(mut f) => found.extend(read_listeners(&mut f, true)?),
+        // A kernel without IPv6.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(found)
 }
 
 /// What to forward for these host listeners (see the module docs).
@@ -102,11 +142,8 @@ pub fn forwards(listening: &[SocketAddr], exclude: &[u16]) -> Vec<SocketAddr> {
 /// Read the host's listeners now and work out the forwards, at most
 /// `MAX_FORWARDS` (the rest are named in a warning).
 pub fn scan(exclude: &[u16]) -> Vec<SocketAddr> {
-    // A table that cannot be read (no tcp6 on a kernel without IPv6) counts as no listeners.
-    let read = |p| std::fs::read_to_string(p).unwrap_or_default();
-    let mut found = listening(&read("/proc/net/tcp"), false);
-    found.extend(listening(&read("/proc/net/tcp6"), true));
-    let mut fwd = forwards(&found, exclude);
+    // Tables that cannot be read count as no listeners.
+    let mut fwd = forwards(&host_listeners().unwrap_or_default(), exclude);
     if fwd.len() > MAX_FORWARDS {
         let dropped: Vec<String> = fwd.split_off(MAX_FORWARDS).iter().map(|a| a.to_string()).collect();
         tracing::warn!(
@@ -118,32 +155,61 @@ pub fn scan(exclude: &[u16]) -> Vec<SocketAddr> {
     fwd
 }
 
-/// Relay connections to the namespace's `addr` to the host's `addr`.
-pub async fn serve(listener: TcpListener, addr: SocketAddr, sh: Arc<Shared>) {
-    let what = format!("host port {addr}");
+/// Where the service behind a forwarded port is.
+#[derive(Clone)]
+pub enum Side {
+    /// On the host, for the program.
+    Host,
+    /// In the namespace (the program's own), for the host.
+    Inside(Arc<Agent>),
+}
+
+impl Side {
+    async fn dial(&self, addr: SocketAddr) -> Result<TcpStream> {
+        match self {
+            Side::Host => Ok(TcpStream::connect(addr).await?),
+            Side::Inside(agent) => {
+                let agent = agent.clone();
+                let s = tokio::task::spawn_blocking(move || agent.socket(addr)).await??;
+                s.set_nonblocking(true)?;
+                Ok(TcpSocket::from_std_stream(s).connect(addr).await?)
+            }
+        }
+    }
+}
+
+/// Relay connections to `addr` on one side to the same `addr` on `side`.
+pub async fn serve(listener: TcpListener, addr: SocketAddr, side: Side, sh: Arc<Shared>) {
+    let (what, via) = match side {
+        Side::Host => (format!("host port {addr}"), "host"),
+        Side::Inside(_) => (format!("program port {addr}"), "program"),
+    };
     loop {
         let (inbound, _, slot) = accept_with_slot(&listener, &sh, &what).await;
         let id = sh.next_conn_id();
         let span = tracing::error_span!("conn", id, target = %addr);
-        let sh = sh.clone();
+        let (sh, side) = (sh.clone(), side.clone());
         tokio::spawn(
             async move {
                 // Held until the task ends. No table entry to close: these connections never
                 // pass the TUN device.
                 let _slot = slot;
                 let _relaying = Relaying::new(&sh, None);
-                tracing::info!("routing to the host's own port");
+                match side {
+                    Side::Host => tracing::info!("routing to the host's own port"),
+                    Side::Inside(_) => tracing::info!("from the host, to the program's port"),
+                }
                 let start = Instant::now();
                 // Bounded as relayed connections are: a stuck service (its
                 // accept queue full) would hold a relay slot for minutes.
-                let dialed = match tokio::time::timeout(sh.live().connect_timeout, TcpStream::connect(addr)).await {
-                    Ok(r) => r.map_err(Into::into),
-                    Err(_) => Err(anyhow::anyhow!("connect to the host's {addr} timed out")),
+                let dialed = match tokio::time::timeout(sh.live().connect_timeout, side.dial(addr)).await {
+                    Ok(r) => r,
+                    Err(_) => Err(anyhow::anyhow!("connect to {addr} timed out")),
                 };
                 let dial = start.elapsed();
                 // As for relayed connections, an abort is a reset: a host port
                 // closed since startup looks refused, not empty.
-                let _ = pump::finish(inbound, dialed, &sh.traffic, start, dial, "host").await;
+                let _ = pump::finish(inbound, dialed, &sh.traffic, start, dial, via).await;
             }
             .instrument(span),
         );
@@ -182,7 +248,7 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap();
-        tokio::spawn(serve(l, gone, sh));
+        tokio::spawn(serve(l, gone, Side::Host, sh));
         let mut c = TcpStream::connect(inside).await.unwrap();
         let r = tokio::io::AsyncReadExt::read(&mut c, &mut [0u8; 1]).await;
         assert_eq!(r.map_err(|e| e.kind()), Err(std::io::ErrorKind::ConnectionReset));
@@ -214,7 +280,7 @@ mod tests {
         };
         // SAFETY: plain syscall on a local pollfd.
         assert_eq!(unsafe { libc::poll(&mut p, 1, 5000) }, 1, "the queued connection");
-        tokio::spawn(serve(l, host, sh));
+        tokio::spawn(serve(l, host, Side::Host, sh));
         let mut c = TcpStream::connect(inside).await.unwrap();
         let r = tokio::time::timeout(
             std::time::Duration::from_secs(3),
@@ -244,7 +310,7 @@ mod tests {
             let (mut r, mut w) = s.split();
             let _ = tokio::io::copy(&mut r, &mut w).await;
         });
-        tokio::spawn(serve(l, host, sh));
+        tokio::spawn(serve(l, host, Side::Host, sh));
         let mut c = TcpStream::connect(inside).await.unwrap();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         c.write_all(b"before").await.unwrap();
@@ -281,6 +347,24 @@ mod tests {
             listening("h\n 0: zz:1 00:0 0A\n", false).is_empty(),
             "garbage is skipped"
         );
+    }
+
+    #[test]
+    fn reading_ends_where_the_connections_begin() {
+        // As before Linux 4.4: a half-open connection among the listeners.
+        let half_open = TCP.replace(
+            "   2: 3500007F",
+            "   2: 0100007F:1538 0100007F:9C41 03 00000000:00000000 01:00000062 00000000   120        0 0\n   2: 3500007F",
+        );
+        for t in [TCP, &half_open] {
+            let got = read_listeners(&mut t.as_bytes(), false).unwrap();
+            assert_eq!(got, [sa("127.0.0.1:5432"), sa("0.0.0.0:8080"), sa("127.0.0.53:53")]);
+        }
+        assert_eq!(read_listeners(&mut TCP6.as_bytes(), true).unwrap().len(), 3);
+        assert!(read_listeners(&mut "".as_bytes(), false).unwrap().is_empty());
+        // The kernel's own table lists ours, whatever connections there are.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(host_listeners().unwrap().contains(&l.local_addr().unwrap()));
     }
 
     #[test]

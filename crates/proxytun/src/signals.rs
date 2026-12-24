@@ -5,6 +5,7 @@
 //! whole tree is gone, the way the program did. SIGHUP and SIGUSR1 are
 //! app.rs's.
 
+use crate::agent::Agent;
 use crate::procfs;
 use crate::witness::Witness;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -51,8 +52,14 @@ pub fn finish(exit: Exit) -> ! {
 /// Wait until every process of the program's tree is gone (we are their
 /// subreaper) and return how the program itself ended. Once it has, the
 /// witness is let go: should it be our child too (we are a pid namespace's
-/// init, or were made a subreaper), it is part of what we wait for.
-pub fn wait_tree(main: libc::pid_t, main_pid: &AtomicI32, witness: Option<&Witness>) -> Exit {
+/// init, or were made a subreaper), it is part of what we wait for. The port
+/// agent always is: it is ended once it is all that is left.
+pub fn wait_tree(
+    main: libc::pid_t,
+    main_pid: &AtomicI32,
+    witness: Option<&Witness>,
+    mut agent: Option<&Agent>,
+) -> Exit {
     let (mut main, mut exit) = (Some(main), Exit::Code(1));
     loop {
         let mut status = 0;
@@ -81,6 +88,13 @@ pub fn wait_tree(main: libc::pid_t, main_pid: &AtomicI32, witness: Option<&Witne
             if let Some(w) = witness {
                 w.stop();
             }
+        }
+        // Gone by itself: its pid may be reused by a process of the program's.
+        if agent.is_some_and(|a| a.pid == pid) {
+            agent = None;
+        }
+        if let (None, Some(a)) = (main, agent) {
+            a.end_if_last();
         }
     }
 }

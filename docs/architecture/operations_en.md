@@ -64,7 +64,7 @@ stateDiagram-v2
 ### 8.1 Hot reload
 
 `kill -HUP <proxytun pid>` rereads the config (including the `--proxy` / `PROXYTUN_PROXY` override); once it validates, the rules and proxy groups are replaced as a whole and health probing restarts with the new `[health]`;
-each proxy's health state and stats start from scratch. Established connections are not affected. `fake_ip_range`, `upstream_dns` and host port forwarding need a restart.
+each proxy's health state and stats start from scratch. Established connections are not affected. `fake_ip_range`, `upstream_dns` and the port forwarding settings need a restart.
 If the config has errors, the old config is kept and the log shows `reload failed`.
 
 ### 8.2 Stats
@@ -90,7 +90,8 @@ Warnings that would repeat at per-packet, per-query or per-accept rates (table f
 | Resource | Limit | When exhausted |
 |---|---|---|
 | proxytun's open files | After starting the program, the soft limit is raised to min(hard limit, `fs.nr_open`); the program still gets the original value | See the next two rows |
-| Connections relayed at once | 8192; two fds per connection, after first reserving 64 + number of host ports + 256 + 32 fds (at most half reserved); fewer when the fd limit is low (warn at startup) | New connections get an immediate RST (`relays_refused`), the program fails at once |
+| Connections relayed at once | 8192; two fds per connection, after first reserving 64 + number of host ports + 64 (for ports opened later) + 256 + 32 fds (at most half reserved); fewer when the fd limit is low (warn at startup) | New connections get an immediate RST (`relays_refused`), the program fails at once |
+| Port forwarding | 250 addresses per direction | Ports beyond are not forwarded, with a warn |
 | NAT table | About 1.03 million entries (including those kept for 75 seconds after close), sustaining about 13,800 new connections per second; a full table is about 200–280 MB | The SYN of a new connection gets an immediate RST (ECONNREFUSED, `dropped_table_full`) |
 | Connections queued for accept | 30 seconds | RST sent to the program |
 | DNS queries handled at once | 1024 | Dropped (`dropped_dns_busy`), the resolver retries |

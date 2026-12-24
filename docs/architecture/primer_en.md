@@ -87,6 +87,7 @@ and it looks up the original target in the NAT table. This is the same idea as t
 | Setup process | proxytun itself, re-exec'd after a fork (`__proxytun_setup`); it creates the namespaces, then execs into the program |
 | Privileged helper | The root process started by sudo in sudo mode (`__proxytun_root_setup`); it exits as soon as the namespaces are created |
 | Witness process | A small process in proxytun's process group (`signal-witness`) that helps proxytun tell whether a signal was sent to the whole process group |
+| Port agent | A small process that stays in the namespace (`port-agent`) and makes sockets there when proxytun asks |
 | Host port forwarding | Makes host TCP ports that listen on loopback or wildcard addresses (`0.0.0.0`, `[::]`) available on the namespace's loopback addresses, with connections forwarded to the host |
 | LINGER | A NAT table entry is kept for 75 seconds after its connection closes, so the final FIN/ACK of the kernels on both ends can still be rewritten |
 | fail-closed | When the proxy is unavailable, the connection fails instead of falling back to a direct connection |

@@ -36,10 +36,24 @@
 # sniff = true
 
 # --- the host's own loopback services -------------------------------------
-# The namespace's 127.0.0.1 is its own. The host's loopback TCP listeners found
-# at start-up are forwarded into it; exclude ports the program listens on itself.
+# The namespace's 127.0.0.1 is its own. The host's loopback TCP listeners are
+# forwarded into it; exclude ports the program listens on itself.
 # host_ports_forward = true
 # host_ports_exclude = []
+# The other way round, off by default: ports the program listens on are opened
+# on the host's loopback (never on an outward address). Set it to true for a
+# login callback or a dev server to be reached from the host's browser; every
+# user of the host can then connect too. Both directions follow ports opened and
+# closed while the program runs (ports_scan_interval_ms below). How the
+# settings work together: docs/CONFIG.md, section 3.4.
+# program_ports_forward = false
+# program_ports_exclude = []
+# How often to look for ports opened or closed, in milliseconds, range 100 to
+# 60000: a new port is reachable after this long at most. Set it to 1000 where
+# the delay matters, such as a login callback (the browser may come back before
+# the port is open). Looking twice as often costs twice the CPU: with the
+# defaults about 0.15% of one core at 2000, 0.3% at 1000.
+# ports_scan_interval_ms = 2000
 
 # --- several proxies (see [[groups]] below) --------------------------------
 # Other group members to try when a proxy handshake fails.
@@ -53,7 +67,7 @@
 #
 # 1. The TCP connect: to a proxy, to a destination reached directly (direct
 #    rules, localnet; a direct domain's lookup included), and to a forwarded
-#    host port. Past it the program's connection is reset rather than left
+#    port. Past it the program's connection is reset rather than left
 #    hanging (on its own the kernel retries for about two minutes, all the
 #    while holding a relay slot); a proxy that did not accept counts as
 #    failing, and the next group member is tried (see retries).
