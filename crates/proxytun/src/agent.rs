@@ -14,9 +14,10 @@
 //!
 //! One question at a time, one message each way: `listen <addr>` or
 //! `socket <addr>` (of that address's family, not connected); the answer is
-//! `ok` with the fd, or `err <errno>`. Before that it says `pid <pid>`, with
-//! its /proc/net/tcp and tcp6 attached: opened inside, they list the
-//! namespace's sockets to whoever reads them.
+//! `ok` with the fd, or `err <errno>`. Before that it says `pid <pid> <its pid
+//! in /proc>` (`procfs::own_pid`, 0 if unknown), with its /proc/net/tcp and
+//! tcp6 attached: opened inside, they list the namespace's sockets to whoever
+//! reads them.
 
 use crate::ctl::{recv_with_fds, send_with_fds};
 use crate::netcfg;
@@ -83,10 +84,11 @@ fn run(sock: OwnedFd) -> ! {
             .iter()
             .filter_map(|p| File::open(p).ok())
             .collect();
+        let in_proc = crate::procfs::own_pid().unwrap_or(0);
         keep_only_low_ports();
         libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
         let fds: Vec<RawFd> = tables.iter().map(|f| f.as_raw_fd()).collect();
-        if send_with_fds(&sock, format!("pid {}", libc::getpid()).as_bytes(), &fds).is_ok() {
+        if send_with_fds(&sock, format!("pid {} {in_proc}", libc::getpid()).as_bytes(), &fds).is_ok() {
             drop(tables);
             while serve_one(&sock).is_ok() {}
         }
@@ -191,6 +193,8 @@ fn tcp_socket(addr: SocketAddr) -> Result<OwnedFd> {
 /// proxytun's side of it.
 pub struct Agent {
     pub pid: libc::pid_t,
+    /// Its pid in /proc, `None` if unknown.
+    in_proc: Option<libc::pid_t>,
     /// `None` once given up on: a late answer would be taken for the next one.
     sock: Mutex<Option<OwnedFd>>,
     /// The namespace's /proc/net/tcp and tcp6 (the latter only with IPv6).
@@ -204,13 +208,15 @@ impl Agent {
         let mut buf = [0u8; 64];
         let (n, fds) = recv_with_fds(&sock, &mut buf)?;
         ensure!(n > 0, "it could not be started");
-        let pid = std::str::from_utf8(&buf[..n])
+        let (pid, in_proc) = std::str::from_utf8(&buf[..n])
             .ok()
-            .and_then(|m| m.strip_prefix("pid ")?.parse().ok())
+            .and_then(|m| m.strip_prefix("pid ")?.split_once(' '))
+            .and_then(|(pid, in_proc)| Some((pid.parse().ok()?, in_proc.parse().ok()?)))
             .context("not its first message")?;
         ensure!(!fds.is_empty(), "/proc/net/tcp cannot be read inside");
         Ok(Agent {
             pid,
+            in_proc: Some(in_proc).filter(|&p| p > 0),
             sock: Mutex::new(Some(sock)),
             tables: Mutex::new(fds.into_iter().map(File::from).collect()),
         })
@@ -225,7 +231,15 @@ impl Agent {
             send_with_fds(sock, format!("{what} {addr}").as_bytes(), &[])?;
             ensure!(crate::sys::readable_within(sock, ANSWER_WITHIN), "it does not answer");
             let mut buf = [0u8; 64];
-            let (n, mut fds) = recv_with_fds(sock, &mut buf)?;
+            let (n, mut fds) = match recv_with_fds(sock, &mut buf) {
+                Ok(got) => got,
+                // It answered, but we had no fd free for the socket: this one is lost, not
+                // the agent, whose message has been taken off all the same.
+                Err(e) if e.downcast_ref() == Some(&nix::errno::Errno::ENOBUFS) => {
+                    return Ok(Err(std::io::Error::from_raw_os_error(libc::EMFILE)))
+                }
+                Err(e) => return Err(e),
+            };
             match (std::str::from_utf8(&buf[..n]).unwrap_or_default(), fds.pop()) {
                 ("ok", Some(fd)) => Ok(Ok(fd)),
                 (m, None) if m.starts_with("err ") => {
@@ -271,6 +285,18 @@ impl Agent {
         Ok(out)
     }
 
+    /// Whether a connection to some listener inside is still to be accepted.
+    pub fn any_unaccepted(&self) -> std::io::Result<bool> {
+        let mut tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+        for f in tables.iter_mut() {
+            std::io::Seek::rewind(f)?;
+            if crate::hostports::any_unaccepted(f)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// End the agent unless we have another child: with the program reaped,
     /// all that remains of its tree descends from a child of ours (we are its
     /// subreaper). The agent itself need not be in the list: non-dumpable, it
@@ -278,24 +304,40 @@ impl Agent {
     /// it there would keep proxytun forever. A child hidden likewise (a setuid
     /// program) is still waited for, only without the agent.
     pub fn end_if_last(&self) {
-        let ours = crate::procfs::children_of(std::process::id() as libc::pid_t);
-        if ours.iter().all(|&p| p == self.pid) && self.is_our_child() {
+        // (Once it is reaped, its pid may be some other process's.)
+        if !self.any_other_child() && is_our_child(self.pid) {
             // SAFETY: plain syscall. Our child, not reaped yet: the pid is still its own.
             unsafe { libc::kill(self.pid, libc::SIGKILL) };
         }
     }
 
-    /// Whether the agent is a child of ours not reaped yet. Once it is reaped,
-    /// its pid may be some other process's.
-    fn is_our_child(&self) -> bool {
-        // No __WALL: before Linux 4.7 waitid refuses it (EINVAL), and a forked
-        // child needs none.
-        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-        // SAFETY: plain syscall with a local siginfo; WNOWAIT leaves the child to be reaped.
-        unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            libc::waitid(libc::P_PID, self.pid as libc::id_t, &mut info, flags) == 0
+    /// Whether we have a child other than the agent, as far as can be seen.
+    fn any_other_child(&self) -> bool {
+        use crate::procfs::{children_of, own_pid};
+        match (self.in_proc, own_pid().and_then(children_of)) {
+            (Some(agent), Ok(ours)) => ours.iter().any(|&p| p != agent),
+            // No fd free to read /proc with, or a /proc that does not have us in it (some
+            // other pid namespace's): ask the kernel about every pid there may be, which
+            // takes seconds at worst (4 million of them).
+            _ => {
+                let max = std::fs::read_to_string("/proc/sys/kernel/pid_max");
+                // Unreadable: the highest it can be set to.
+                let max = max.ok().and_then(|m| m.trim().parse().ok()).unwrap_or(1 << 22);
+                (1..=max).any(|p| p != self.pid && is_our_child(p))
+            }
         }
+    }
+}
+
+/// Whether `pid` is a child of ours not reaped yet.
+fn is_our_child(pid: libc::pid_t) -> bool {
+    // No __WALL: before Linux 4.7 waitid refuses it (EINVAL), and a forked
+    // child needs none.
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: plain syscall with a local siginfo; WNOWAIT leaves the child to be reaped.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) == 0
     }
 }
 
@@ -303,12 +345,27 @@ impl Agent {
 mod tests {
     use super::*;
 
+    impl Agent {
+        /// Of `addr` alone: the test's namespace is the host's, with listeners of others.
+        fn any_unaccepted_at(&self, addr: SocketAddr) -> bool {
+            use std::io::Read;
+            let mut table = String::new();
+            let mut tables = self.tables.lock().unwrap();
+            std::io::Seek::rewind(&mut tables[0]).unwrap();
+            tables[0].read_to_string(&mut table).unwrap();
+            let port = format!(":{:04X} ", addr.port());
+            let line = |(i, l): &(usize, &str)| *i == 0 || (l.contains(&port) && l.contains(" 0A "));
+            let ours: Vec<&str> = table.lines().enumerate().filter(line).map(|(_, l)| l).collect();
+            crate::hostports::any_unaccepted(&mut ours.join("\n").as_bytes()).unwrap()
+        }
+    }
+
     /// An agent in the test's own namespace, served by a thread.
     fn agent() -> Agent {
         let (ours, theirs) = socket_pair().unwrap();
         std::thread::spawn(move || {
             let t = File::open("/proc/self/net/tcp").unwrap();
-            send_with_fds(&theirs, b"pid 1", &[t.as_raw_fd()]).unwrap();
+            send_with_fds(&theirs, b"pid 1 1", &[t.as_raw_fd()]).unwrap();
             while serve_one(&theirs).is_ok() {}
         });
         Agent::connect(ours).unwrap()
@@ -324,6 +381,12 @@ mod tests {
         assert!(a.listeners().unwrap().contains(&addr));
         let e = a.listen(addr).unwrap().unwrap_err();
         assert_eq!(e.raw_os_error(), Some(libc::EADDRINUSE));
+        // A connection waiting to be accepted is seen, and no longer once it is.
+        assert!(!a.any_unaccepted_at(addr));
+        let _c = TcpStream::connect(addr).unwrap();
+        assert!(a.any_unaccepted_at(addr));
+        let _s = l.accept().unwrap();
+        assert!(!a.any_unaccepted_at(addr));
         // An error is an answer: the agent still serves.
         assert!(a.socket(addr).unwrap().peer_addr().is_err(), "not connected yet");
         assert!(!a.is_lost());
@@ -336,7 +399,7 @@ mod tests {
         assert!(Agent::connect(ours).is_err());
         let (ours, theirs) = socket_pair().unwrap();
         let t = File::open("/proc/self/net/tcp").unwrap();
-        send_with_fds(&theirs, b"pid 1", &[t.as_raw_fd()]).unwrap();
+        send_with_fds(&theirs, b"pid 1 1", &[t.as_raw_fd()]).unwrap();
         let a = Agent::connect(ours).unwrap();
         drop(theirs);
         assert!(a.is_lost(), "noticed without asking it for anything");

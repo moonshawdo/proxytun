@@ -30,7 +30,7 @@ flowchart TD
   (`comm` 与命令行都改),所以 `pkill proxytun`、`killall proxytun`、`pidof proxytun` 不会选中它。
   proxytun 是 pid 命名空间的 1 号进程(容器没加 `--init`)或预先被设为 subreaper 时，孤儿见证会被过继回来，所以程序被回收后
   proxytun 关闭见证的管道，让它退出、被回收。
-- **端口代理**(`port-agent`)也是 double-fork 出来的，但留在命名空间里、在自己的会话中，屏蔽所有信号。它过继给 proxytun;程序被回收后，proxytun 看不到别的子进程时将其结束(`hidepid` 下它自己在 `/proc` 里也看不到)，所以不影响"等整棵树"。
+- **端口代理**(`port-agent`)也是 double-fork 出来的，但留在命名空间里、在自己的会话中，屏蔽所有信号。它过继给 proxytun;程序被回收后，proxytun 看不到别的子进程时将其结束(`hidepid` 下它自己在 `/proc` 里也看不到;`/proc` 读不了时改问内核)，所以不影响"等整棵树"。
 - **sudo `use_pty` 下**程序离开了 sudo 的会话，在自己的会话和进程组里运行，不在 G 里(第 5 节)。
 
 ### 6.2 信号
@@ -80,7 +80,7 @@ flowchart TD
 
 ### 6.3 退出
 
-- **程序正常退出**:proxytun 等整棵进程树结束后，以程序的退出码退出。
+- **程序正常退出**:proxytun 等整棵进程树结束、再把程序最后发出的数据送完(最多 2 秒，到时没送完的用 RST 关闭)后，以程序的退出码退出。
 - **程序被信号杀死**:proxytun 关掉 core、恢复默认处置、解除屏蔽后对自己发同一个信号，调用方看到的同样是"被信号杀死"
   (`timeout`、sudo、strace 的做法)。bash 循环里按 Ctrl+C 会停下(bash 只在子进程被信号杀死时停止循环),
   systemd 停止服务时不算失败。proxytun 自己因信号退出(程序已退出后的 Ctrl+C、收到第二个 SIGTERM,不论间隔多久)同样以该信号结束。

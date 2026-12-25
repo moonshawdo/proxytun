@@ -9,6 +9,16 @@ one here.
 
 ## v0.2.0
 
+### 🐞 Fixes
+
+- What the program sent just before it ended is delivered before proxytun exits, for 2
+  seconds at most; a connection cut off then ends in a reset, not in a clean end.
+- `kill <proxytun>` reaches the program even when no more processes or threads can be
+  created for the user (`ulimit -u`).
+- In a pid namespace with the outer one's `/proc` (`unshare --pid` without
+  `--mount-proc`), Ctrl+C no longer reaches the program twice; sudo mode refuses to run
+  there, as it cannot check its caller.
+
 ### ✨ New features
 
 - Host ports opened after startup are reachable from the program too, by default

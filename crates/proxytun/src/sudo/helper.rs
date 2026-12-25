@@ -209,6 +209,11 @@ fn helper(args: &[OsString]) -> Result<()> {
         nix::unistd::getuid().is_root() && nix::unistd::geteuid().is_root(),
         "the helper must be started by sudo"
     );
+    // What we check about the caller is read there, by its pid.
+    ensure!(
+        crate::procfs::own_pid().ok() == Some(std::process::id() as libc::pid_t),
+        "/proc is another pid namespace's (`unshare --pid` without `--mount-proc`?)"
+    );
     let id = |v: &str| -> Result<u32> {
         std::env::var(v)
             .with_context(|| format!("{v} is not set: run proxytun as yourself, it calls sudo itself"))?

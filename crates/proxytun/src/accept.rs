@@ -14,6 +14,7 @@ use proxytun_core::types::Target;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tracing::{field, Instrument, Span};
@@ -30,7 +31,12 @@ pub async fn accept_with_slot(
     what: &str,
 ) -> (tokio::net::TcpStream, SocketAddr, tokio::sync::OwnedSemaphorePermit) {
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let accepted = std::future::poll_fn(|cx| {
+            let _guard = sh.accepting.lock().unwrap_or_else(|e| e.into_inner());
+            let r = std::task::ready!(listener.poll_accept(cx));
+            Poll::Ready(r.map(|(stream, peer)| (stream, peer, sh.relay_slots.clone().try_acquire_owned())))
+        });
+        let (stream, peer, slot) = match accepted.await {
             Ok(v) => v,
             Err(e) => {
                 if sh.accept_failed_logged.due() {
@@ -45,7 +51,7 @@ pub async fn accept_with_slot(
                 continue;
             }
         };
-        match sh.relay_slots.clone().try_acquire_owned() {
+        match slot {
             Ok(slot) => return (stream, peer, slot),
             Err(_) => refuse_busy(sh, stream),
         }
@@ -139,7 +145,11 @@ async fn relay_one(sh: &Shared, stream: tokio::net::TcpStream, peer: SocketAddr)
         Span::current().record("target", field::display(dst));
         tracing::info!("dns over tcp");
         let start = Instant::now();
-        dns::serve_tcp(stream, &sh.pool, sh.upstream_dns, &sh.dns).await;
+        // An answer is of no use to a program that has ended.
+        tokio::select! {
+            _ = dns::serve_tcp(stream, &sh.pool, sh.upstream_dns, &sh.dns) => {}
+            _ = sh.traffic.program_gone() => {}
+        }
         tracing::info!(ms = start.elapsed().as_millis() as u64, "closed");
         return Ok(());
     }

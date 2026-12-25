@@ -8,15 +8,17 @@
 //!     browser there reaches it, a login's callback or a dev server.
 //!
 //! Each side's listeners include those we put there for the other: they are
-//! left out, or every port would echo back. The sides needed are therefore read
+//! left out, or every port would echo back. Both sides are therefore read
 //! before anything changes, and a listener of ours is closed for certain
-//! before the next reading.
+//! before the next reading. Both every time, even with one direction on: that a
+//! port was somebody's a moment ago cannot be found out later (`note_taken`).
 
 use crate::agent::Agent;
 use crate::hostports::{self, Side};
 use crate::netcfg;
 use crate::state::Shared;
 use anyhow::{bail, ensure, Result};
+use proxytun_core::net::pump::Program;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -36,6 +38,9 @@ pub struct Watch {
     /// back (a restarted service would be lost for good). Nobody inside is
     /// kept from them, as the program may not bind them either.
     pub keep_low: bool,
+    /// Listeners there may be in all, both directions together: as many as
+    /// fds were set aside for (`app::later_ports`).
+    pub max_open: usize,
     pub proxy_ports: Arc<ProxyPorts>,
 }
 
@@ -106,10 +111,10 @@ struct Served {
     open: BTreeMap<SocketAddr, JoinHandle<()>>,
     /// Those that could not be opened: said once, tried again every time.
     refused: BTreeSet<SocketAddr>,
-    /// Ports wanted here that the other side has itself, and when it was last
-    /// seen to.
-    taken: BTreeMap<u16, Instant>,
-    /// `MAX_FORWARDS` exceeded, said once.
+    /// Ports the other side has itself, or had until lately: not to be opened
+    /// there (see `note_taken`).
+    taken: BTreeMap<u16, Option<Instant>>,
+    /// As many open as may be, said once.
     full: bool,
 }
 
@@ -139,12 +144,13 @@ fn others_ports(there: &[SocketAddr], ours: &BTreeSet<SocketAddr>) -> BTreeSet<u
     all.iter().filter(|a| !ours.contains(a)).map(|a| a.port()).collect()
 }
 
-/// Bring `taken` up to date at `now`: `new` are the addresses wanted, `others`
-/// the ports somebody has there. What is left in it is not to be opened.
-fn note_taken(taken: &mut BTreeMap<u16, Instant>, new: &[SocketAddr], others: &BTreeSet<u16>, now: Instant) {
-    let wanted: BTreeSet<u16> = new.iter().map(|a| a.port()).collect();
-    taken.extend(wanted.intersection(others).map(|&p| (p, now)));
-    taken.retain(|p, seen| wanted.contains(p) && now.duration_since(*seen) < FREE_FOR);
+/// Bring `taken` up to date with a reading at `now` that found `others`, the
+/// ports somebody has there: all of them, wanted or not, as one may only be
+/// wanted once its service is down. With each, when it was first found free
+/// again: counted from there, however far apart the readings are.
+fn note_taken(taken: &mut BTreeMap<u16, Option<Instant>>, others: &BTreeSet<u16>, now: Instant) {
+    taken.extend(others.iter().map(|&p| (p, None)));
+    taken.retain(|p, free| others.contains(p) || now.duration_since(*free.get_or_insert(now)) < FREE_FOR);
 }
 
 impl Served {
@@ -164,12 +170,12 @@ impl Served {
         }
     }
 
-    /// Open `new` with `listen` and serve each from `side`; `others` are the
-    /// ports somebody has already where they are to be opened.
+    /// Open `new` with `listen` and serve each from `side`; `room` is how many
+    /// may be open here.
     async fn open<F>(
         &mut self,
         new: Vec<SocketAddr>,
-        others: &BTreeSet<u16>,
+        room: usize,
         side: &Side,
         sh: &Arc<Shared>,
         what: &str,
@@ -179,13 +185,13 @@ impl Served {
         F: Fn(SocketAddr) -> Result<std::io::Result<TcpListener>> + Clone + Send + 'static,
     {
         self.refused.retain(|a| new.contains(a));
-        note_taken(&mut self.taken, &new, others, Instant::now());
         for a in new {
-            if self.open.len() >= hostports::MAX_FORWARDS {
+            if self.open.len() >= room {
                 if !std::mem::replace(&mut self.full, true) {
                     tracing::warn!(
-                        "{what}: {} already, {a} and later ones left out",
-                        hostports::MAX_FORWARDS
+                        "{what}: {} already, as many as may be (see the open-file limit at startup), \
+                         {a} and later ones left out",
+                        self.open.len()
                     );
                 }
                 break;
@@ -204,7 +210,7 @@ impl Served {
                 Err(e) => {
                     // Taken since the reading, or bound without listening yet.
                     if e.raw_os_error() == Some(libc::EADDRINUSE) {
-                        self.taken.entry(a.port()).or_insert_with(Instant::now);
+                        self.taken.entry(a.port()).or_insert(None);
                     }
                     if self.refused.insert(a) {
                         refused(side, a, &e);
@@ -248,7 +254,10 @@ pub async fn run(sh: Arc<Shared>, agent: Arc<Agent>, watch: Watch, started: BTre
     let mut program = Served::default();
     loop {
         if let Err(e) = step(&sh, &agent, &watch, &mut host, &mut program).await {
-            tracing::warn!("{e:#}: ports opened from now on are not noticed");
+            // With the program gone, so is the agent, and nobody is missing it.
+            if *sh.traffic.program.borrow() == Program::Running {
+                tracing::warn!("{e:#}: ports opened from now on are not noticed");
+            }
             // The program's ports can no longer be reached; the host's still can.
             let all = program.open.keys().copied().collect();
             close_program(&mut program, all, &watch).await;
@@ -311,9 +320,8 @@ struct Changes {
     others_on_host: BTreeSet<u16>,
 }
 
-/// Read both sides, as far as needed: finding the listeners has the kernel
-/// walk its whole connection table, most of what this costs when nothing
-/// changes.
+/// Read both sides: finding the listeners has the kernel walk its whole
+/// connection table, most of what this costs when nothing changes.
 async fn changed(
     agent: &Arc<Agent>,
     watch: &Watch,
@@ -331,13 +339,13 @@ async fn changed(
     }
     let (host_open, program_open) = (host.addrs(), program.addrs());
     let mut c = Changes::default();
-    let mut host_table = None;
-    let mut inside_table = None;
+    let host_now = read!(on_host());
+    let inside_now = read!(inside(agent));
+    c.others_inside = others_ports(&inside_now, &host_open);
+    c.others_on_host = others_ports(&host_now, &program_open);
     if let Some(exclude) = &watch.host {
-        let now = read!(on_host());
-        (c.new_host, c.gone_host) = changes(&now, exclude, &host_open, &program_open);
+        (c.new_host, c.gone_host) = changes(&host_now, exclude, &host_open, &program_open);
         c.gone_host.retain(|a| !(watch.keep_low && a.port() < 1024));
-        host_table = Some(now);
         // A long table takes several reads, and one that changes in between may lack a
         // listener that was there all along: only what a second look lacks too is gone.
         if !c.gone_host.is_empty() {
@@ -346,27 +354,11 @@ async fn changed(
         }
     }
     if let Some(exclude) = &watch.program {
-        let now = read!(inside(agent));
-        (c.new_program, c.gone_program) = changes(&now, exclude, &program_open, &host_open);
-        inside_table = Some(now);
+        (c.new_program, c.gone_program) = changes(&inside_now, exclude, &program_open, &host_open);
         if !c.gone_program.is_empty() {
             let gone = changes(&read!(inside(agent)), exclude, &program_open, &host_open).1;
             c.gone_program.retain(|a| gone.contains(a));
         }
-    }
-    if !c.new_host.is_empty() {
-        let there = match inside_table {
-            Some(t) => t,
-            None => read!(inside(agent)),
-        };
-        c.others_inside = others_ports(&there, &host_open);
-    }
-    if !c.new_program.is_empty() {
-        let there = match host_table {
-            Some(t) => t,
-            None => read!(on_host()),
-        };
-        c.others_on_host = others_ports(&there, &program_open);
     }
     Ok(Ok(c))
 }
@@ -381,16 +373,20 @@ async fn apply(
 ) -> Result<()> {
     host.close(c.gone_host, "host port").await;
     close_program(program, c.gone_program, watch).await;
+    let now = Instant::now();
+    note_taken(&mut host.taken, &c.others_inside, now);
+    note_taken(&mut program.taken, &c.others_on_host, now);
+    let room = |others: &Served| hostports::MAX_FORWARDS.min(watch.max_open.saturating_sub(others.open.len()));
     let a = agent.clone();
     let what = "host port reachable inside";
-    host.open(c.new_host, &c.others_inside, &Side::Host, sh, what, move |addr| {
+    host.open(c.new_host, room(program), &Side::Host, sh, what, move |addr| {
         a.listen(addr)
     })
     .await?;
     let ports = watch.proxy_ports.clone();
     let (what, side) = ("the program's port reachable on the host", Side::Inside(agent.clone()));
     program
-        .open(c.new_program, &c.others_on_host, &side, sh, what, move |addr| {
+        .open(c.new_program, room(host), &side, sh, what, move |addr| {
             Ok(ports.listen(addr))
         })
         .await
@@ -440,18 +436,21 @@ mod tests {
     #[test]
     fn a_port_seen_taken_is_left_alone_until_free_for_a_while() {
         let (mut taken, t0) = (BTreeMap::new(), Instant::now());
-        let want = sa(&["127.0.0.1:8080", "[::1]:8080", "127.0.0.1:9090"]);
         let (busy, free) = (BTreeSet::from([8080]), BTreeSet::new());
-        note_taken(&mut taken, &want, &busy, t0);
-        assert!(taken.keys().eq([&8080]));
-        // Its service is being restarted: not ours to take.
-        note_taken(&mut taken, &want, &free, t0 + FREE_FOR / 2);
+        note_taken(&mut taken, &busy, t0);
         assert!(taken.contains_key(&8080));
-        // Back, and gone for good later: counted from when it was last seen.
-        note_taken(&mut taken, &want, &busy, t0 + FREE_FOR / 2);
-        note_taken(&mut taken, &want, &free, t0 + FREE_FOR);
+        // Its service is being restarted: not ours to take. Even if it was last seen long
+        // ago, by the reading before this one: it may have ended just now.
+        let t1 = t0 + FREE_FOR * 6;
+        note_taken(&mut taken, &free, t1);
         assert!(taken.contains_key(&8080));
-        note_taken(&mut taken, &want, &free, t0 + FREE_FOR * 3 / 2);
+        // Back, and gone for good later: counted anew.
+        note_taken(&mut taken, &busy, t1 + FREE_FOR / 2);
+        let t2 = t1 + FREE_FOR;
+        note_taken(&mut taken, &free, t2);
+        note_taken(&mut taken, &free, t2 + FREE_FOR / 2);
+        assert!(taken.contains_key(&8080));
+        note_taken(&mut taken, &free, t2 + FREE_FOR);
         assert!(taken.is_empty());
     }
 

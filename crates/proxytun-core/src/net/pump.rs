@@ -2,21 +2,67 @@
 //! them, then close both sides (a reset after an abort) and log how it ended.
 //! Shared by `relay::route` and the binary's host-port forwarding.
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
+use std::future::{poll_fn, Future};
 use std::io;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::{pin, Pin};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{copy_bidirectional_with_sizes, AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
+
+/// Where the program is, for the connections still being relayed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Program {
+    #[default]
+    Running,
+    /// Its whole tree has ended. What it sent is still delivered; nobody is
+    /// left to take what comes back.
+    Gone,
+    /// No more time for that: what is still relayed ends as an abort.
+    Cut,
+}
 
 /// Bytes relayed so far, all connections together: `up` from the program
-/// towards its targets, `down` back.
+/// towards its targets, `down` back; and whether the program is still there.
 #[derive(Default)]
 pub struct Traffic {
     pub up: AtomicU64,
     pub down: AtomicU64,
+    pub program: watch::Sender<Program>,
+}
+
+impl Traffic {
+    /// Resolves once the program has ended (`Program::Gone`, or already `Cut`).
+    pub async fn program_gone(&self) {
+        // (The sender is ours: no error.)
+        let _ = self.program.subscribe().wait_for(|p| *p != Program::Running).await;
+    }
+
+    async fn cut(&self) {
+        let _ = self.program.subscribe().wait_for(|p| *p == Program::Cut).await;
+    }
+}
+
+/// `dial` the way out for `inbound`, unless the program ends meanwhile and
+/// has sent nothing on it, or time is up: given up on then.
+pub async fn dial_for<T>(inbound: &TcpStream, traffic: &Traffic, dial: impl Future<Output = Result<T>>) -> Result<T> {
+    let pointless = async {
+        traffic.program_gone().await;
+        // Its socket is closed by now, or about to be: what it sent, or the end (a reset too).
+        if matches!(inbound.peek(&mut [0]).await, Ok(1..)) {
+            traffic.cut().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        r = dial => r,
+        _ = async { tokio::select! { _ = pointless => {}, _ = traffic.cut() => {} } } => {
+            Err(anyhow!("given up, the program has ended"))
+        }
+    }
 }
 
 /// Bytes one connection moved each way.
@@ -43,7 +89,8 @@ fn log_closed(start: Instant, dial: Duration, via: &str, moved: &Transfer, r: &R
 /// or failed to be: copy both ways, then log how it ended. An abort reaches
 /// each side as one, a reset: a transfer cut off, or a target that could not
 /// be reached, must not look like a complete (or empty) one ending in a FIN.
-/// `start` is when the connection came in, `dial` how long dialing took.
+/// `start` is when the connection came in, `dial` how long dialing took;
+/// `to_program` says that the program is at the far end, not at `inbound`.
 pub async fn finish(
     mut inbound: TcpStream,
     out: Result<TcpStream>,
@@ -51,10 +98,11 @@ pub async fn finish(
     start: Instant,
     dial: Duration,
     via: &str,
+    to_program: bool,
 ) -> Result<()> {
     let (moved, r) = match out {
         Ok(mut out) => {
-            let (moved, r) = pump(&mut inbound, &mut out, traffic).await;
+            let (moved, r) = pump(&mut inbound, &mut out, traffic, to_program).await;
             // The copy broke midway: with a zero linger, closing `out` (it drops at the end
             // of this arm) sends an RST instead of a FIN, so the target sees an abort.
             if r.is_err() {
@@ -77,36 +125,63 @@ pub async fn finish(
 /// each way (`up` = read from `a`), also when it ended in an error. A plain
 /// copy, not splice(2): for connections that came in through the TUN device
 /// it measured about a third faster (the TUN thread is the bottleneck either
-/// way, and splice only adds to it). See docs/DESIGN.md.
-async fn pump(a: &mut TcpStream, b: &mut TcpStream, traffic: &Traffic) -> (Transfer, Result<()>) {
+/// way, and splice only adds to it). See docs/DESIGN.md. Once the program
+/// (`b` if `to_program`, else `a`) is gone, its own direction is all that is
+/// waited for.
+async fn pump(a: &mut TcpStream, b: &mut TcpStream, traffic: &Traffic, to_program: bool) -> (Transfer, Result<()>) {
     // No Nagle on either leg: a relay must pass small writes on at once.
     a.set_nodelay(true).ok();
     b.set_nodelay(true).ok();
+    let (a_shut, b_shut) = (AtomicBool::new(false), AtomicBool::new(false));
+    // Shut down once all the program sent has been passed on.
+    let delivered = if to_program { &a_shut } else { &b_shut };
     // Counted in wrappers as bytes pass: the copy's own counts are lost when it fails.
     let mut a = Counted {
         s: a,
         n: 0,
         total: &traffic.up,
+        shut: &a_shut,
     };
     let mut b = Counted {
         s: b,
         n: 0,
         total: &traffic.down,
+        shut: &b_shut,
     };
     // Each direction runs until its reader hits EOF, then shuts down the other side's
     // writing half (a FIN); the first error ends both directions.
     // 64 KiB buffers: the 8 KiB default costs throughput on fast links.
-    let r = copy_bidirectional_with_sizes(&mut a, &mut b, 64 * 1024, 64 * 1024).await;
-    (Transfer { up: a.n, down: b.n }, r.map(|_| ()).map_err(Into::into))
+    let r = {
+        let mut copy = pin!(copy_bidirectional_with_sizes(&mut a, &mut b, 64 * 1024, 64 * 1024));
+        let mut program = traffic.program.subscribe();
+        loop {
+            let now = *program.borrow_and_update();
+            if now == Program::Cut {
+                break Err(anyhow!("cut off, the program has ended"));
+            }
+            let step = poll_fn(|cx| match copy.as_mut().poll(cx) {
+                Poll::Ready(r) => Poll::Ready(r.map(|_| ()).map_err(Into::into)),
+                Poll::Pending if now == Program::Gone && delivered.load(Ordering::Relaxed) => Poll::Ready(Ok(())),
+                Poll::Pending => Poll::Pending,
+            });
+            tokio::select! {
+                biased;
+                r = step => break r,
+                _ = program.changed() => {}
+            }
+        }
+    };
+    (Transfer { up: a.n, down: b.n }, r)
 }
 
 /// One side of a relayed connection, counting the bytes read from it (in `n`,
 /// and in the shared `total` as they pass, so long transfers show up in the
-/// stats before they end).
+/// stats before they end) and noting when its writing half is shut down.
 struct Counted<'a> {
     s: &'a mut TcpStream,
     n: u64,
     total: &'a AtomicU64,
+    shut: &'a AtomicBool,
 }
 
 impl AsyncRead for Counted<'_> {
@@ -134,7 +209,11 @@ impl AsyncWrite for Counted<'_> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.s).poll_shutdown(cx)
+        let r = Pin::new(&mut *self.s).poll_shutdown(cx);
+        if let Poll::Ready(Ok(())) = r {
+            self.shut.store(true, Ordering::Relaxed);
+        }
+        r
     }
 }
 
@@ -156,11 +235,14 @@ mod tests {
 
     /// client <-> [a  pump  b] <-> server
     async fn pumped() -> (TcpStream, TcpStream, Pumped) {
+        pumped_with(Arc::default(), false).await
+    }
+
+    async fn pumped_with(traffic: Arc<Traffic>, to_program: bool) -> (TcpStream, TcpStream, Pumped) {
         let (client, mut a) = tcp_pair().await;
         let (mut b, server) = tcp_pair().await;
-        let traffic = Arc::new(Traffic::default());
         let h = tokio::spawn(async move {
-            let (moved, r) = pump(&mut a, &mut b, &traffic).await;
+            let (moved, r) = pump(&mut a, &mut b, &traffic, to_program).await;
             (moved, r, traffic)
         });
         (client, server, h)
@@ -174,7 +256,7 @@ mod tests {
         let (client, mut a) = tcp_pair().await;
         let (mut b, server) = tcp_pair().await;
         drop((client, server));
-        let _ = pump(&mut a, &mut b, &Traffic::default()).await;
+        let _ = pump(&mut a, &mut b, &Traffic::default(), false).await;
         assert!(a.nodelay().unwrap(), "inbound");
         assert!(b.nodelay().unwrap(), "outbound");
     }
@@ -229,6 +311,42 @@ mod tests {
         let (moved, r, _) = h.await.unwrap();
         r.unwrap();
         assert_eq!(moved, Transfer { up: 7, down: 10 });
+    }
+
+    #[tokio::test]
+    async fn once_the_program_is_gone_only_what_it_sent_is_waited_for() {
+        for to_program in [false, true] {
+            let traffic = Arc::new(Traffic::default());
+            let (client, server, h) = pumped_with(traffic.clone(), to_program).await;
+            let (mut program, mut peer) = if to_program { (server, client) } else { (client, server) };
+            let sent = pattern(16 << 20);
+            let sent2 = sent.clone();
+            // It sends, closes and ends, all before the peer (which never closes) reads much.
+            let w = tokio::spawn(async move { program.write_all(&sent2).await.unwrap() });
+            traffic.program.send_replace(Program::Gone);
+            let mut got = Vec::new();
+            peer.read_to_end(&mut got).await.unwrap();
+            assert!(got == sent, "to_program {to_program}: {} bytes", got.len());
+            w.await.unwrap();
+            let r = tokio::time::timeout(Duration::from_secs(5), h).await;
+            r.expect("nothing more to wait for").unwrap().1.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_delivered_in_time_ends_as_an_abort() {
+        let traffic = Arc::new(Traffic::default());
+        let (mut client, a) = tcp_pair().await;
+        let (b, mut server) = tcp_pair().await;
+        let t2 = traffic.clone();
+        let h = tokio::spawn(async move { finish(a, Ok(b), &t2, Instant::now(), Duration::ZERO, "test", false).await });
+        client.write_all(b"half of it").await.unwrap();
+        let mut got = [0u8; 10];
+        server.read_exact(&mut got).await.unwrap();
+        traffic.program.send_replace(Program::Cut);
+        assert!(h.await.unwrap().is_err());
+        let e = server.read(&mut got).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionReset, "no clean end");
     }
 
     #[tokio::test]

@@ -192,7 +192,7 @@ the program's connections to those addresses are forwarded to the host (mapping 
 #### `host_ports_forward`
 
 - Type: bool; default `true`; changing it needs a restart. The command-line option `--no-host-ports` is equivalent to `false`.
-- At most 250 addresses at a time (`[::]:P` counts as two), the excess is not forwarded (listed in full in a warn at startup; later on, one warn naming the first); port 53 is not forwarded (DNS must be answered by the fake DNS); listeners are forwarded whichever user owns them.
+- At most 250 addresses at a time (`[::]:P` counts as two), and those opened after startup, both directions together, at most 1/8 of the hard open-files limit (`ulimit -Hn`); the excess is not forwarded (listed in full in a warn at startup; later on, one warn naming the first); port 53 is not forwarded (DNS must be answered by the fake DNS); listeners are forwarded whichever user owns them.
 - After startup the ports are checked at regular intervals: new ones are forwarded, closed ones go away (established connections are not affected). In sudo mode, ports below 1024 opened after startup are not forwarded (one warn), and those forwarded at startup stay.
 - A port the program already listens on is not forwarded: the program's own wins. It is forwarded only about 10 seconds after the program closed it, so a program restarting its server does not lose the port.
 
@@ -230,8 +230,7 @@ the program's connections to those addresses are forwarded to the host (mapping 
 
   | | 2000 | 1000 |
   |---|---|---|
-  | Default config, idle host | 0.15% | 0.28% |
-  | Both directions on, idle host | 0.29% | 0.53% |
+  | Idle host (the same with the default config and with both directions on) | 0.35% | 0.70% |
   | Both directions on, 200 listeners and 5000 connections on the host | 0.60% | 1.12% |
 
 #### Directions and exclude lists together

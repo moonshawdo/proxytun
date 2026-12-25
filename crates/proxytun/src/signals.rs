@@ -7,7 +7,9 @@
 
 use crate::agent::Agent;
 use crate::procfs;
+use crate::state::Shared;
 use crate::witness::Witness;
+use proxytun_core::net::pump::Program;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
@@ -204,8 +206,9 @@ const WITNESS_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 /// Read SIGINT / SIGQUIT / SIGTERM from the signalfd `fd` and act on each:
 /// end proxytun now (`on_exit_signal`), or `WITNESS_DELAY` later pass it on
 /// to the program as `forward_to` says. `main_pid` is the program's pid, 0
-/// once it is reaped.
-pub fn spawn_exit_signal_task(fd: OwnedFd, main_pid: Arc<AtomicI32>, witness: Option<Arc<Witness>>) {
+/// once it is reaped. Once its whole tree is gone, a signal only cuts short
+/// the delivery of what it sent last.
+pub fn spawn_exit_signal_task(fd: OwnedFd, main_pid: Arc<AtomicI32>, witness: Option<Arc<Witness>>, sh: Arc<Shared>) {
     tokio::spawn(async move {
         // SAFETY: an OwnedFd stays open and is the same fd for as long as the
         // AsyncFd owns it.
@@ -233,6 +236,13 @@ pub fn spawn_exit_signal_task(fd: OwnedFd, main_pid: Arc<AtomicI32>, witness: Op
             let pid = main_pid.load(Ordering::SeqCst);
             let action = on_exit_signal(sig, info.ssi_code, pid > 0, terms);
             if action == ExitSignal::Exit {
+                // Nothing of the program's tree is left, only data it sent
+                // (`app::deliver_the_rest`): no more time for that, and we end as it did.
+                if *sh.traffic.program.borrow() != Program::Running {
+                    tracing::info!(sig, "ending the last connections on a signal");
+                    sh.traffic.program.send_replace(Program::Cut);
+                    continue;
+                }
                 tracing::info!(sig, "exiting on a signal");
                 finish(Exit::Signal(sig))
             }

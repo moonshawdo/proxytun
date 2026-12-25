@@ -72,6 +72,22 @@ pub fn listening(table: &str, v6: bool) -> Vec<SocketAddr> {
 /// every connection after: reading ends there, so that a host with a hundred
 /// thousand connections does not have them all printed each time.
 pub fn read_listeners(table: &mut impl std::io::Read, v6: bool) -> std::io::Result<Vec<SocketAddr>> {
+    Ok(listening(&listener_lines(table)?, v6))
+}
+
+/// Whether some listener of an open table has a connection nobody accepted yet.
+pub fn any_unaccepted(table: &mut impl std::io::Read) -> std::io::Result<bool> {
+    let text = listener_lines(table)?;
+    Ok(text.lines().skip(1).any(|line| {
+        // The 5th field is `tx_queue:rx_queue`, in hex: for a listener, the latter is the
+        // length of its accept queue.
+        let mut f = line.split_whitespace().skip(3);
+        let (state, queues) = (f.next(), f.next().and_then(|q| q.split_once(':')));
+        state == Some(LISTEN) && queues.is_some_and(|(_, rx)| rx.bytes().any(|b| b != b'0'))
+    }))
+}
+
+fn listener_lines(table: &mut impl std::io::Read) -> std::io::Result<String> {
     use std::io::BufRead;
     let mut text = String::new();
     let mut lines = std::io::BufReader::new(table);
@@ -86,7 +102,7 @@ pub fn read_listeners(table: &mut impl std::io::Read, v6: bool) -> std::io::Resu
             break;
         }
     }
-    Ok(listening(&text, v6))
+    Ok(text)
 }
 
 /// The host's listening sockets now.
@@ -202,14 +218,19 @@ pub async fn serve(listener: TcpListener, addr: SocketAddr, side: Side, sh: Arc<
                 let start = Instant::now();
                 // Bounded as relayed connections are: a stuck service (its
                 // accept queue full) would hold a relay slot for minutes.
-                let dialed = match tokio::time::timeout(sh.live().connect_timeout, side.dial(addr)).await {
-                    Ok(r) => r,
-                    Err(_) => Err(anyhow::anyhow!("connect to {addr} timed out")),
+                let within = sh.live().connect_timeout;
+                let dial = async {
+                    match tokio::time::timeout(within, side.dial(addr)).await {
+                        Ok(r) => r,
+                        Err(_) => Err(anyhow::anyhow!("connect to {addr} timed out")),
+                    }
                 };
+                let dialed = pump::dial_for(&inbound, &sh.traffic, dial).await;
                 let dial = start.elapsed();
                 // As for relayed connections, an abort is a reset: a host port
                 // closed since startup looks refused, not empty.
-                let _ = pump::finish(inbound, dialed, &sh.traffic, start, dial, via).await;
+                let to_program = matches!(side, Side::Inside(_));
+                let _ = pump::finish(inbound, dialed, &sh.traffic, start, dial, via, to_program).await;
             }
             .instrument(span),
         );

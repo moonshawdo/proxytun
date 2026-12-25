@@ -243,6 +243,14 @@ impl Nat {
         Some(e.dst)
     }
 
+    /// Whether some connection of the program's is still to be accepted.
+    pub fn any_waiting(&self) -> bool {
+        self.embryonic.iter().chain(&self.queued).any(|(_, key)| {
+            let e = self.by_key.get(key);
+            e.is_some_and(|e| matches!(e.state, State::Embryonic(_) | State::Queued { .. }))
+        })
+    }
+
     /// The relay is done with the connection from `nat`.
     pub fn close(&mut self, nat: SocketAddrV4, now: Instant) {
         let Some(key) = self.key(nat) else { return };

@@ -488,7 +488,7 @@ CHANGELOG.md           各版本的改动(英文),即 Release 的发布说明
 | 主机上连不上程序监听的端口 | 日志里有没有 `the program's port … cannot be opened on the host`(主机上该端口已被占用)?是否配置了 `program_ports_forward = true`(默认关闭)?端口是否在 `program_ports_exclude` 里、是否用了 `--no-program-ports`?只开在回环地址上，本机 IP 连不上 |
 | 连本机 IP、容器 IP 等很久后空回复(curl 报 `Empty reply from server`) | 日志里该连接是 `decision=Proxy`:地址被送去了代理，代理到不了。把网段写进 `localnet`,见[访问本机 IP 与 Docker 容器](#访问本机-ip-与-docker-容器) |
 | 程序在命名空间里监听报 `EADDRINUSE` | 主机上同一端口有服务，被转发进来了:`host_ports_exclude` 排除它 |
-| 连接卡住 | 统计里的丢弃计数:`dropped_no_flow`(找不到连接的 TCP 包)、`dropped_table_full`(地址改写表满)、`relays_refused`(同时中继的连接已达上限，启动时 warn 写明上限;CentOS 7 默认 fd 上限 4096 约 1840 条，启动时转发的主机端口越多越少)、`dropped_dns_busy`(同时处理的 DNS 查询已达 1024 个)、`dropped_unparsed`(IPv6、分片)、`dropped_other_proto`(ICMP 等) |
+| 连接卡住 | 统计里的丢弃计数:`dropped_no_flow`(找不到连接的 TCP 包)、`dropped_table_full`(地址改写表满)、`relays_refused`(同时中继的连接已达上限，启动时 warn 写明上限;CentOS 7 默认 fd 上限 4096 约 1620 条，启动时转发的主机端口越多越少)、`dropped_dns_busy`(同时处理的 DNS 查询已达 1024 个)、`dropped_unparsed`(IPv6、分片)、`dropped_other_proto`(ICMP 等) |
 
 ## 许可证
 

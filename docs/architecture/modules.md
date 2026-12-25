@@ -135,10 +135,10 @@ flowchart LR
 | `packet.rs` | IPv4 / TCP / UDP 头的解析、地址改写与增量校验和，构造 RST、UDP 应答、ICMP 端口不可达 |
 | `hostports.rs` | 读回环与通配地址的监听(`/proc/net/tcp`、`tcp6`),算出要在另一侧开的地址：启动时扫描一次主机(这批监听由准备进程或特权助手绑定),之后由 `portwatch.rs` 定期调用;accept 后把连接转到主机，或(`program_ports_forward`)转到程序的端口 |
 | `agent.rs` | 端口代理：留在命名空间里的小进程 `port-agent`,按需创建监听或 socket,经 SCM_RIGHTS 交回 proxytun |
-| `portwatch.rs` | 每隔 `ports_scan_interval_ms` 读主机的监听表，开了 `program_ports_forward`(默认关)时也读命名空间的，据此增减相应方向的端口转发，排除 proxytun 自己开的监听 |
+| `portwatch.rs` | 每隔 `ports_scan_interval_ms` 读主机和命名空间两侧的监听表，据此增减相应方向的端口转发，排除 proxytun 自己开的监听 |
 | `witness.rs` | 见证进程:double-fork、改名为 `signal-witness`、屏蔽 INT/QUIT/TERM,经管道回答"有哪些待处理信号" |
 | `doctor.rs` | `--doctor`:配置读不了或有错时记一项 FAIL,仍用默认设置检查主机;按真实路径建一次命名空间跑 `true`,报告架构、内核版本、TUN、模式(user namespace 不可用时报告 sudo 模式能否用)、Yama、主机端口、每个代理(按 `[health] timeout_ms` 探测) |
-| `procfs.rs` | 解析 `/proc/<pid>/stat` 里的父进程、进程组、会话(从最后一个 `)` 往后数，程序名含空格和括号也不错位)、一个进程的子进程、内核版本号;信号转发、sudo 助手(校验调用者、加入进程组)、挂载传播方式、端口代理的收尾、自检都用它 |
+| `procfs.rs` | 解析 `/proc/<pid>/stat` 里的父进程、进程组、会话(从最后一个 `)` 往后数，程序名含空格和括号也不错位)、一个进程的子进程、自己在 `/proc` 里的 pid、内核版本号，以及用系统调用查一个进程的进程组;信号转发、sudo 助手(校验调用者、加入进程组)、挂载传播方式、端口代理的收尾、自检都用它 |
 | `sys.rs` | 几个模块共用的 libc 薄封装:close-on-exec 的管道(sudo 助手、见证进程)、由信号列表构造 `sigset_t`(signals、见证进程、准备进程 exec 前恢复屏蔽)、限时等 fd 可读 `readable_within`(控制通道的 `recv_setup`、sudo 助手、端口代理) |
 
 ### 4.3 `crates/proxytun-core` 各模块
@@ -178,6 +178,6 @@ proxytun 进程里各部分通过一个 `Shared` 结构(`state.rs`)共享状态�
 | 主线程 | 启动完成后只做 `waitpid(-1)`,等程序的整棵进程树结束 |
 | `tun` 线程 | 阻塞读 TUN,写回转发的 TCP 包;数据面的瓶颈，见 [PERFORMANCE.md](../PERFORMANCE.md)。DNS 应答和清扫发出的 RST 由 tokio 线程直接写 TUN |
 | tokio 工作线程 | 中继、端口转发、端口监视、DNS、健康探测、清扫、信号 |
-| tokio 阻塞线程池 | direct 规则对域名的 `getaddrinfo`、问见证进程、读监听表、开监听、向端口代理要 socket;最多 64 个线程(都占用户的进程数额度) |
+| tokio 阻塞线程池 | direct 规则对域名的 `getaddrinfo`、问见证进程、读监听表、开监听、向端口代理要 socket;最多 64 个线程(都占用户的进程数额度),建了就一直留着 |
 | 见证进程 | 独立的小进程，与 proxytun 同一进程组(第 6 节) |
 | 端口代理 | 命名空间里的小进程 `port-agent`,在自己的会话里;按 proxytun 的请求创建监听或 socket,不搬运数据(第 6 节) |

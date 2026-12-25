@@ -52,7 +52,7 @@
 # 60000: a new port is reachable after this long at most. Set it to 1000 where
 # the delay matters, such as a login callback (the browser may come back before
 # the port is open). Looking twice as often costs twice the CPU: with the
-# defaults about 0.15% of one core at 2000, 0.3% at 1000.
+# defaults about 0.35% of one core at 2000, 0.7% at 1000.
 # ports_scan_interval_ms = 2000
 
 # --- several proxies (see [[groups]] below) --------------------------------

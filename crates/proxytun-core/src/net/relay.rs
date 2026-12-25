@@ -5,7 +5,7 @@
 
 use crate::live::{Live, SniffCfg};
 use crate::net::fakeip::FakeGuard;
-use crate::net::pump::{finish, Traffic};
+use crate::net::pump::{dial_for, finish, Traffic};
 use crate::policy::Policy;
 use crate::proxy;
 use crate::sniff::{self, Sniffed};
@@ -72,17 +72,21 @@ pub async fn route(live: &Live, traffic: &Traffic, inbound: TcpStream, pending: 
             tracing::info!(ms = start.elapsed().as_millis() as u64, "closed: blocked by a rule");
             return Ok(());
         }
-        Decision::Direct => dial_direct(target, live.connect_timeout)
+        Decision::Direct => dial_for(&inbound, traffic, dial_direct(target, live.connect_timeout))
             .await
             .map(|s| (s, None, "direct".to_string())),
         Decision::Proxy { group } => match live.registry.group(&group) {
-            Some(g) => proxy::dial_group(
-                g,
-                target,
-                live.retries,
-                live.fail_threshold,
-                live.connect_timeout,
-                live.handshake_timeout,
+            Some(g) => dial_for(
+                &inbound,
+                traffic,
+                proxy::dial_group(
+                    g,
+                    target,
+                    live.retries,
+                    live.fail_threshold,
+                    live.connect_timeout,
+                    live.handshake_timeout,
+                ),
             )
             .await
             .map(|(s, conn, node)| (s, Some(conn), node)),
@@ -99,7 +103,7 @@ pub async fn route(live: &Live, traffic: &Traffic, inbound: TcpStream, pending: 
         }
         Err(e) => (Err(e), None, "-".to_string()),
     };
-    finish(inbound, out, traffic, start, dial, &via).await
+    finish(inbound, out, traffic, start, dial, &via, false).await
 }
 
 /// Notice a dead path to the proxy or target, which nothing else would: the

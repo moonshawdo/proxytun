@@ -19,12 +19,14 @@ use proxytun_core::config::{Config, HealthCfg};
 use proxytun_core::health;
 use proxytun_core::live::build_live;
 use proxytun_core::net::fakeip::FakePool;
+use proxytun_core::net::pump::Program;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicI32;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub struct Args {
     pub config: PathBuf,
@@ -168,7 +170,9 @@ pub fn run(args: Args) -> Result<Exit> {
     };
     let (child, ns, by_sudo) = spawn_program(&setup, args.no_sudo)?;
     // Only after the fork, so the program keeps the original open-file limit.
-    let relays = relay_capacity(raise_fd_limit(), ns.forwards.len() + LATER_PORTS);
+    let soft = raise_fd_limit();
+    let max_ports = ns.forwards.len() + later_ports(soft);
+    let relays = relay_capacity(soft, max_ports);
     // A caller that ignores SIGCHLD (that survives exec) would have the kernel
     // reap our children unasked, the program's exit status with them. The
     // program, forked already and waiting for the go-ahead, keeps the
@@ -198,10 +202,11 @@ pub fn run(args: Args) -> Result<Exit> {
     proxy_ports.reserve(live.registry.nodes.iter().map(|n| n.addr))?;
     let watch = portwatch::Watch {
         keep_low: by_sudo,
+        max_open: max_ports,
         proxy_ports: proxy_ports.clone(),
         host: host_ports.then(|| cfg.host_ports_exclude.clone()),
         program: program_ports.then(|| cfg.program_ports_exclude.clone()),
-        every: std::time::Duration::from_millis(cfg.ports_scan_interval_ms),
+        every: Duration::from_millis(cfg.ports_scan_interval_ms),
     };
     // Shared with the sweeper, which writes resets to the programs.
     let tun = Arc::new(tun);
@@ -233,11 +238,17 @@ pub fn run(args: Args) -> Result<Exit> {
         // process limit, which the program shares; the default would allow
         // 512.
         .max_blocking_threads(64)
+        // For good, that is. Ended after a while without work, the last one could not be
+        // replaced once the program has used up that limit, and tokio panics then: a
+        // SIGTERM would not be passed on, the ports no longer watched.
+        .thread_keep_alive(Duration::from_secs(365 * 24 * 3600))
         .build()
         .context("build tokio runtime")?;
     // The async side (spawned from inside the runtime, as tokio::spawn needs),
     // then the TUN thread: both must be serving before the program runs.
     rt.block_on(async {
+        // The first of them, while there is a thread to be had.
+        tokio::task::spawn_blocking(|| {}).await?;
         let prober = start_services(
             &sh,
             &tun,
@@ -248,7 +259,7 @@ pub fn run(args: Args) -> Result<Exit> {
         )?;
         spawn_signal_handlers(sh.clone(), args.config.clone(), proxy_override, proxy_ports, prober);
         if let Some(fd) = exit_fd {
-            signals::spawn_exit_signal_task(fd, main_pid.clone(), witness);
+            signals::spawn_exit_signal_task(fd, main_pid.clone(), witness, sh.clone());
         }
         Ok::<_, anyhow::Error>(())
     })?;
@@ -268,10 +279,52 @@ pub fn run(args: Args) -> Result<Exit> {
     child.go()?;
 
     let exit = signals::wait_tree(child.pid, &main_pid, tree_witness.as_deref(), agent.as_deref());
+    rt.block_on(deliver_the_rest(&sh, relays, agent.as_deref()));
     // Don't wait for blocking tasks still running (a slow host name lookup),
     // as dropping the runtime would.
     rt.shutdown_background();
     Ok(exit)
+}
+
+/// How long what the program sent just before it ended may take to get through.
+const DELIVER_WITHIN: Duration = Duration::from_secs(2);
+
+/// With the program's tree gone, wait for the connections still being relayed
+/// (`relays` slots in all) to pass on what it sent, as the kernel would have
+/// gone on doing without us. Those that take too long are reset: a FIN would
+/// make what did arrive look complete. A signal ends the wait likewise
+/// (`signals::spawn_exit_signal_task`).
+async fn deliver_the_rest(sh: &Shared, relays: usize, agent: Option<&Agent>) {
+    let relaying = || {
+        let _guard = sh.accepting.lock().unwrap_or_else(|e| e.into_inner());
+        sh.relay_slots.available_permits() < relays
+    };
+    // Looked for in the order a connection goes through them, or one that moves on
+    // meanwhile would be missed: captured ones not accepted yet (host ports' have no entry
+    // in the table, only their place in the accept queue), then those with a slot.
+    let undelivered =
+        || sh.nat().any_waiting() || agent.is_some_and(|a| a.any_unaccepted().unwrap_or(false)) || relaying();
+    let done = || async {
+        // (`relaying` first: the cheaper one, and most often what is waited for.)
+        while relaying() || undelivered() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    let mut program = sh.traffic.program.subscribe();
+    sh.traffic.program.send_replace(Program::Gone);
+    let all = tokio::select! {
+        _ = done() => true,
+        _ = tokio::time::sleep(DELIVER_WITHIN) => false,
+        _ = program.wait_for(|p| *p == Program::Cut) => false,
+    };
+    if !all {
+        tracing::warn!(
+            "{} connections had not passed on all the program sent before it ended: reset",
+            relays - sh.relay_slots.available_permits()
+        );
+        sh.traffic.program.send_replace(Program::Cut);
+        let _ = tokio::time::timeout(Duration::from_millis(200), done()).await;
+    }
 }
 
 /// Start the program in its namespace, waiting for the go-ahead: through a
@@ -375,13 +428,17 @@ fn raise_fd_limit() -> u64 {
     l.rlim_cur
 }
 
-/// Fds set aside for listeners of ports opened while the program runs.
-const LATER_PORTS: usize = 64;
+/// How many ports opened while the program runs may be forwarded with `soft`
+/// open files, both directions together: an fd is set aside for each. As many
+/// as each direction allows, but at most an eighth of a small limit.
+fn later_ports(soft: u64) -> usize {
+    (soft / 8).min(2 * hostports::MAX_FORWARDS as u64) as usize
+}
 
 /// How many connections may be relayed at once with `soft` open files: two
 /// fds each, once the rest is set aside: some 64 fixed ones (the TUN device,
 /// the listener, the runtime, health probes), the `host_ports` listeners
-/// (with `LATER_PORTS`), and as many DNS forwards and host name lookups as may run at once; but
+/// (with `later_ports`), and as many DNS forwards and host name lookups as may run at once; but
 /// at most half a small limit. `MAX_RELAYS` at most. Beyond it a connection
 /// is reset at once (`relays_refused`), instead of waiting in the accept
 /// queue for an fd, or failing its dial.
@@ -478,6 +535,10 @@ mod tests {
         // A small limit: half for the rest at most.
         assert_eq!(relay_capacity(64, 4), 16);
         assert_eq!(relay_capacity(0, 0), 1);
+        // The ports opened later come out of the same half.
+        assert_eq!(later_ports(64), 8);
+        assert_eq!(relay_capacity(1024, later_ports(1024)), (1024 - rest - 128) / 2);
+        assert_eq!(later_ports(1 << 20), 2 * hostports::MAX_FORWARDS);
     }
 
     #[test]

@@ -30,7 +30,7 @@ flowchart TD
   (both `comm` and the command line), so `pkill proxytun`, `killall proxytun` and `pidof proxytun` do not pick it.
   When proxytun is pid 1 of its pid namespace (a container without `--init`) or was made a subreaper beforehand, the orphaned witness is reparented back to it, so after the program is reaped
   proxytun closes the witness's pipe so that it exits and is reaped.
-- **The port agent** (`port-agent`) is double-forked too, but stays in the namespace, in a session of its own, with every signal blocked. It is reparented to proxytun, which ends it once the program is reaped and no other child is to be seen (under `hidepid` the agent itself is not visible in `/proc` either), so it does not affect "waiting for the whole tree".
+- **The port agent** (`port-agent`) is double-forked too, but stays in the namespace, in a session of its own, with every signal blocked. It is reparented to proxytun, which ends it once the program is reaped and no other child is to be seen (under `hidepid` the agent itself is not visible in `/proc` either; when `/proc` cannot be read, the kernel is asked instead), so it does not affect "waiting for the whole tree".
 - **Under sudo `use_pty`** the program has left sudo's session and runs in its own session and process group, not in G (section 5).
 
 ### 6.2 Signals
@@ -80,7 +80,7 @@ flowchart TD
 
 ### 6.3 Exit
 
-- **The program exits normally**: once the whole process tree has ended, proxytun exits with the program's exit status.
+- **The program exits normally**: once the whole process tree has ended and what the program sent last has been passed on (2 seconds at most; what is not through by then is closed with RST), proxytun exits with the program's exit status.
 - **The program is killed by a signal**: proxytun disables core dumps, restores the default disposition, unblocks the signal and sends the same signal to itself, so the caller also sees "killed by a signal"
   (what `timeout`, sudo and strace do). Ctrl+C in a bash loop stops the loop (bash stops a loop only when the child was killed by a signal),
   and systemd stopping the service does not count as a failure. When proxytun itself exits because of a signal (Ctrl+C after the program has exited, a second SIGTERM received, however long after the first), it likewise ends by that signal.

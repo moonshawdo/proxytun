@@ -1446,10 +1446,19 @@ sys.exit(3 if n[0] == 1 else 4)
 /// own (as a shell job would be), wait until the program says "ready", deliver
 /// a signal with `deliver`, and return (exit code, stdout).
 fn interrupt_run(script: &Path, args: &[&str], deliver: impl FnOnce(i32)) -> (Option<i32>, String) {
+    interrupt_run_by(Command::new(BIN), script, args, deliver)
+}
+
+/// The same with proxytun started by `cmd`, its last argument so far.
+fn interrupt_run_by(
+    mut cmd: Command,
+    script: &Path,
+    args: &[&str],
+    deliver: impl FnOnce(i32),
+) -> (Option<i32>, String) {
     use std::os::unix::process::CommandExt;
     let dir = script.parent().unwrap();
     let cfg = write_cfg(dir, "127.0.0.1:1".parse().unwrap(), "", "");
-    let mut cmd = Command::new(BIN);
     cmd.arg("-c")
         .arg(&cfg)
         .args(["--", "python3", script.to_str().unwrap()])
@@ -1533,6 +1542,24 @@ fn a_group_signal_is_not_duplicated_however_the_program_takes_it() {
             assert_eq!(code, Some(3), "{sig} {style}\n{out}");
         }
     }
+}
+
+/// In a pid namespace with the outer one's /proc, that has some other process
+/// under the program's pid.
+#[test]
+fn a_group_signal_is_not_duplicated_where_proc_has_other_pids() {
+    require!("python3", "unshare");
+    let dir = tmp_dir("sig-outer-proc");
+    let script = dir.join("sig.py");
+    std::fs::write(&script, PY_SIGNAL).unwrap();
+    let mut cmd = Command::new("unshare");
+    // (`unshare` itself ignores both signals while it waits.)
+    cmd.args(["-Urpf", BIN]);
+    let (code, out) = interrupt_run_by(cmd, &script, &["SIGINT"], |pgid| unsafe {
+        libc::kill(-pgid, libc::SIGINT);
+    });
+    assert!(out.contains("handled 1"), "got a forwarded duplicate\n{out}");
+    assert_eq!(code, Some(3), "{out}");
 }
 
 #[test]
@@ -3069,6 +3096,28 @@ fn without_keyctl_the_helper_cannot_check_the_keyring_and_refuses() {
     assert!(!marker.exists(), "the program must not run");
 }
 
+/// The helper checks its caller through /proc: with an outer pid namespace's,
+/// that would be some other process.
+#[test]
+fn the_helper_refuses_a_proc_with_other_pids() {
+    require_centos7!();
+    let dir = shared_dir("sudo-outer-proc");
+    let cfg = write_cfg(&dir, "127.0.0.1:1".parse().unwrap(), "", "");
+    let marker = dir.join("ran");
+    let mut cmd = Command::new("unshare");
+    cmd.args(["--user", "--map-auto", "--map-root-user", "--pid", "--fork", "sh", "-c"]);
+    cmd.arg(
+        "echo 0 > /proc/sys/user/max_user_namespaces && \
+         PATH=\"$0:$PATH\" exec setpriv --reuid=1000 --regid=1000 --clear-groups -- \"$@\"",
+    );
+    cmd.arg(fake_sudo_dir().expect("fake sudo builds")).arg(BIN);
+    cmd.arg("-c").arg(&cfg).args(["--", "touch"]).arg(&marker);
+    let out = run_cmd(cmd, &[]);
+    assert_ne!(out.code, 0, "{}", out.dump());
+    assert!(out.stderr.contains("another pid namespace"), "{}", out.dump());
+    assert!(!marker.exists(), "the program must not run");
+}
+
 #[test]
 fn the_helper_refuses_a_sudo_that_traces_or_filters_its_command() {
     require_centos7!();
@@ -3721,6 +3770,16 @@ fn a_port_the_host_has_on_ipv6_is_not_opened_on_ipv4_for_the_program() {
     assert!(child.wait().unwrap().success());
 }
 
+/// The pid of the port agent of the proxytun `pid`.
+fn agent_of(pid: u32) -> Option<i32> {
+    let parent = format!("(port-agent) S {pid} ");
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .find(|e| std::fs::read_to_string(e.path().join("stat")).is_ok_and(|s| s.contains(&parent)))
+        .and_then(|e| e.file_name().to_str()?.parse().ok())
+}
+
 /// Without the agent the program's ports cannot be reached: they must not
 /// stay open on the host, taken for nothing.
 #[test]
@@ -3735,13 +3794,7 @@ fn the_programs_ports_are_closed_on_the_host_when_the_agent_dies() {
     std::fs::write(dir.join("go"), "").unwrap();
     let (mut child, log) = spawn_bg(&cfg, &["python3", "-c", PY_LATE_SERVER, &d, "127.0.0.1", &p]);
     wait_for("the program's port on the host", || fetch(port).is_some());
-    let parent = format!("(port-agent) S {} ", child.0.id());
-    let agent = std::fs::read_dir("/proc")
-        .unwrap()
-        .flatten()
-        .find(|e| std::fs::read_to_string(e.path().join("stat")).is_ok_and(|s| s.contains(&parent)))
-        .and_then(|e| e.file_name().to_str()?.parse::<i32>().ok())
-        .expect("the agent");
+    let agent = agent_of(child.id()).expect("the agent");
     unsafe { libc::kill(agent, libc::SIGKILL) };
     wait_for("the port closing", || TcpListener::bind(("127.0.0.1", port)).is_ok());
     assert!(log.lock().unwrap().contains("not noticed"), "and it is said");
@@ -3879,6 +3932,347 @@ fn the_port_agent_does_not_keep_proxytun_where_proc_hides_it() {
         assert!(start.elapsed() > Duration::from_secs(2), "{}", out.dump());
         assert!(!out.stderr.contains("not noticed"), "ended too early\n{}", out.dump());
     }
+}
+
+/// Set the soft limit `which` of a running process; returns the one before.
+fn set_soft_limit(pid: u32, which: libc::__rlimit_resource_t, soft: u64) -> u64 {
+    unsafe {
+        let mut l: libc::rlimit = std::mem::zeroed();
+        assert_eq!(libc::prlimit(pid as i32, which, std::ptr::null(), &mut l), 0);
+        let before = std::mem::replace(&mut l.rlim_cur, soft);
+        assert_eq!(libc::prlimit(pid as i32, which, &l, std::ptr::null_mut()), 0);
+        before
+    }
+}
+
+/// In a pid namespace of its own but with the outer one's /proc (`unshare
+/// --pid` without `--mount-proc`), /proc has other pids than the system calls.
+#[test]
+fn the_port_agent_does_not_keep_proxytun_where_proc_has_other_pids() {
+    require!("unshare");
+    let dir = tmp_dir("agent-outer-proc");
+    let cfg = write_cfg(&dir, "127.0.0.1:1".parse().unwrap(), LATE_PORTS, "");
+    let mut cmd = Command::new("unshare");
+    cmd.args(["-Urpf", "timeout", "-k", "2", "15", BIN, "-c", cfg.to_str().unwrap()]);
+    // Nor may it be ended before what the program leaves behind.
+    cmd.args(["--", "sh", "-c", "sleep 2.5 & exit 7"]);
+    let start = Instant::now();
+    let out = run_cmd(cmd, &[]);
+    assert_eq!(out.code, 7, "{}", out.dump());
+    assert!(start.elapsed() > Duration::from_secs(2), "{}", out.dump());
+    assert!(!out.stderr.contains("not noticed"), "ended too early\n{}", out.dump());
+}
+
+/// Out of fds for a while: the ports that could not be opened then are later,
+/// and what the program left behind keeps its ports.
+#[test]
+fn running_out_of_fds_for_a_while_does_not_end_port_forwarding() {
+    require!("python3");
+    let dir = tmp_dir("ports-no-fds");
+    // No host ports but our own: those of the tests running meanwhile take fds too.
+    let held: Vec<_> = (0..40).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+    let ours: Vec<SocketAddr> = held.iter().map(|l| l.local_addr().unwrap()).collect();
+    drop(held);
+    let others: Vec<u16> = (1..=65535).filter(|p| ours.iter().all(|a| a.port() != *p)).collect();
+    let top = format!("{LATE_PORTS}\nhost_ports_exclude = {others:?}");
+    let cfg = write_cfg(&dir, "127.0.0.1:1".parse().unwrap(), &top, "");
+    let port = free_port();
+    let script = format!(
+        "import os, subprocess, sys, time\n\
+         subprocess.Popen(['python3', '-c', sys.argv[1], '{d}', '127.0.0.1', '{port}'])\n\
+         while not os.path.exists('{d}/leave'): time.sleep(0.02)\n\
+         sys.exit(7)\n",
+        d = dir.display()
+    );
+    let (mut child, log) = spawn_bg(&cfg, &["python3", "-c", &script, PY_LATE_SERVER]);
+    std::fs::write(dir.join("go"), "").unwrap();
+    wait_for("the server's port", || fetch(port).is_some());
+    let said = |what: String| log.lock().unwrap().contains(&what);
+
+    // More host ports than fds left.
+    let before = set_soft_limit(child.id(), libc::RLIMIT_NOFILE, 40);
+    let _on_host: Vec<_> = ours.iter().map(|a| TcpListener::bind(a).unwrap()).collect();
+    wait_for("no fd being left", || said("Too many open files".into()));
+    set_soft_limit(child.id(), libc::RLIMIT_NOFILE, before);
+    wait_for("the rest being opened", || {
+        ours.iter().all(|a| said(format!("host port reachable inside: {a}\n")))
+    });
+
+    // None at all as the program ends: /proc cannot be read.
+    set_soft_limit(child.id(), libc::RLIMIT_NOFILE, 3);
+    std::fs::write(dir.join("leave"), "").unwrap();
+    wait_for("the program's end", || said("program exited".into()));
+    std::thread::sleep(Duration::from_millis(1500));
+    set_soft_limit(child.id(), libc::RLIMIT_NOFILE, before);
+    assert!(fetch(port).is_some(), "{}", log.lock().unwrap());
+    assert!(!said("not noticed".into()), "{}", log.lock().unwrap());
+
+    // Nor does it keep proxytun once that has ended too.
+    set_soft_limit(child.id(), libc::RLIMIT_NOFILE, 3);
+    std::fs::write(dir.join("stop"), "").unwrap();
+    std::fs::write(dir.join("end"), "").unwrap();
+    wait_for("proxytun's end", || child.try_wait().unwrap().is_some());
+    assert_eq!(child.wait().unwrap().code(), Some(7));
+}
+
+/// Ports opened later take no more fds than were set aside for them: the
+/// program's connections still find theirs.
+#[test]
+fn many_ports_opened_later_leave_fds_for_connections() {
+    require!("python3");
+    let mock = start_mock_proxy(start_origin());
+    let dir = tmp_dir("ports-many");
+    let cfg = write_cfg(&dir, mock.addr, LATE_PORTS, "");
+    let script = "import socket, time, urllib.request\n\
+                  held = [socket.create_server(('127.0.0.1', 0)) for _ in range(60)]\n\
+                  time.sleep(2)\n\
+                  print(urllib.request.urlopen('http://many.test/', timeout=5).read().decode())\n";
+    let mut cmd = Command::new("sh");
+    // (No host ports: how many the host has varies.)
+    cmd.arg("-c")
+        .arg("ulimit -n 64; exec \"$BIN\" --no-host-ports -c \"$CFG\" -- python3 -c \"$PROG\"");
+    let env = [("BIN", BIN), ("CFG", cfg.to_str().unwrap()), ("PROG", script)];
+    let out = run_cmd(cmd, &env);
+    assert_eq!(out.stdout.trim(), BODY, "{}", out.dump());
+    assert!(out.stderr.contains("left out"), "{}", out.dump());
+}
+
+/// A service of the host's that restarts finds its port again, although the
+/// program was waiting for it: it takes the port inside as soon as ours is
+/// gone there.
+#[test]
+fn a_restarted_service_of_the_hosts_does_not_lose_its_port_to_the_programs() {
+    require!("python3");
+    let dir = tmp_dir("port-restart-host");
+    let on_host = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = on_host.local_addr().unwrap();
+    let cfg = write_cfg(&dir, "127.0.0.1:1".parse().unwrap(), LATE_PORTS, "");
+    let script = format!(
+        "import os, socket, time\n\
+         s = None\n\
+         while not os.path.exists('{d}/end'):\n    \
+             time.sleep(0.02)\n    \
+             try: s = s or socket.create_server(('127.0.0.1', {port}))\n    \
+             except OSError: open('{d}/waiting', 'w'); continue\n    \
+             open('{d}/has-it', 'w')\n",
+        d = dir.display(),
+        port = addr.port()
+    );
+    let (mut child, log) = spawn_bg(&cfg, &["python3", "-c", &script]);
+    wait_for("the program's first try", || dir.join("waiting").exists());
+    // Long enough for a reading with the service there.
+    std::thread::sleep(Duration::from_millis(1200));
+    drop(on_host);
+    wait_for("the program getting the port", || dir.join("has-it").exists());
+    std::thread::sleep(Duration::from_millis(1500));
+    TcpListener::bind(addr).unwrap_or_else(|e| panic!("{e}\n{}", log.lock().unwrap()));
+    std::fs::write(dir.join("end"), "").unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+/// With the user's process limit used up no thread can be started: proxytun
+/// must already have those it needs, however long it had nothing to do.
+#[test]
+fn sigterm_reaches_the_program_when_no_thread_can_be_started() {
+    require!("python3");
+    let dir = tmp_dir("no-threads");
+    let cfg = write_cfg(&dir, "127.0.0.1:1".parse().unwrap(), "host_ports_forward = false", "");
+    let script = format!(
+        "import signal, sys, time\n\
+         signal.signal(signal.SIGTERM, lambda *a: sys.exit(5))\n\
+         open('{}/up', 'w'); time.sleep(40)\n",
+        dir.display()
+    );
+    let (mut child, log) = spawn_bg(&cfg, &["python3", "-c", &script]);
+    wait_for("the program", || dir.join("up").exists());
+    // (Root is not held to it: nothing to see there.)
+    set_soft_limit(child.id(), libc::RLIMIT_NPROC, 1);
+    // tokio's threads end after 10 s without work by default.
+    std::thread::sleep(Duration::from_secs(12));
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    wait_for("the end", || child.try_wait().unwrap().is_some());
+    assert_eq!(child.wait().unwrap().code(), Some(5), "{}", log.lock().unwrap());
+}
+
+/// What the program sent just before it ended still arrives, whichever side
+/// connected.
+#[test]
+fn what_the_program_sent_last_arrives_after_its_end() {
+    require!("python3");
+    const N: usize = 8_000_000;
+    // About 20 MB/s, much slower than the program sends: most is still on its way as it ends.
+    let read_slowly = |mut c: TcpStream| {
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let (mut got, mut buf) = (Vec::new(), vec![0u8; 100_000]);
+        loop {
+            match c.read(&mut buf) {
+                Ok(0) => return Ok(got),
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) => return Err((e.kind(), got.len())),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let dir = tmp_dir("last-words");
+    let cfg = write_cfg(&dir, "127.0.0.1:1".parse().unwrap(), LATE_PORTS, "");
+
+    // To a service of the host's.
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let t = std::thread::spawn(move || read_slowly(l.accept().unwrap().0));
+    let data = format!("bytes(i * 31 % 251 for i in range(251)) * {}", N / 251);
+    let script = format!("import socket\nsocket.create_connection(('127.0.0.1', {port})).sendall({data})\n");
+    let out = run(&cfg, &[], &["python3", "-c", &script], &[]);
+    assert_eq!(out.code, 0, "{}", out.dump());
+    let got = t.join().unwrap().unwrap();
+    let want = Vec::from_iter((0..251).map(|i| (i * 31 % 251) as u8)).repeat(N / 251);
+    assert!(got == want, "{} of {}\n{}", got.len(), want.len(), out.dump());
+
+    // To a client on the host.
+    let port = free_port();
+    let script = format!(
+        "import socket\n\
+         s = socket.create_server(('127.0.0.1', {port}))\n\
+         while True:\n    \
+             c, _ = s.accept()\n    \
+             if c.recv(2) == b'go': break\n\
+         c.sendall({data})\n"
+    );
+    let (mut child, log) = spawn_bg(&cfg, &["python3", "-c", &script]);
+    let mut c = None;
+    wait_for("the program's port", || {
+        c = TcpStream::connect(("127.0.0.1", port)).ok();
+        c.is_some()
+    });
+    let mut c = c.unwrap();
+    c.write_all(b"go").unwrap();
+    let got = read_slowly(c).unwrap();
+    assert!(got == want, "{} of {}\n{}", got.len(), want.len(), log.lock().unwrap());
+    assert!(child.wait().unwrap().success());
+}
+
+/// A peer that does not take it holds proxytun up for a moment only, and does
+/// not see a clean end.
+#[test]
+fn what_nobody_takes_does_not_hold_proxytun_and_ends_in_a_reset() {
+    require!("python3");
+    let dir = tmp_dir("last-words-stuck");
+    let cfg = write_cfg(&dir, "127.0.0.1:1".parse().unwrap(), "", "");
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let t = std::thread::spawn(move || l.accept().unwrap().0);
+    // More than the buffers on the way take: it ends (killed) with the rest unsent.
+    let script = format!(
+        "import os, signal, socket\n\
+         s = socket.create_connection(('127.0.0.1', {port})); s.settimeout(1)\n\
+         try: s.sendall(bytes(100_000_000))\n\
+         except TimeoutError: os.kill(os.getpid(), signal.SIGKILL)\n"
+    );
+    let start = Instant::now();
+    let out = run(&cfg, &[], &["python3", "-c", &script], &[]);
+    assert_eq!(out.code, -libc::SIGKILL, "{}", out.dump());
+    assert!(start.elapsed() < Duration::from_secs(10), "{}", out.dump());
+    assert!(out.stderr.contains("had not passed on all"), "{}", out.dump());
+    let mut c = t.join().unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let e = std::io::copy(&mut c, &mut std::io::sink()).expect_err("a clean end");
+    assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset);
+}
+
+/// Nothing is left to deliver: a proxy or resolver that does not answer must
+/// not hold up the end.
+#[test]
+fn a_connection_the_program_gave_up_on_does_not_hold_up_the_end() {
+    require!("python3");
+    let dir = tmp_dir("gave-up");
+    // Takes connections and never answers.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = silent.local_addr().unwrap();
+    let top = format!("upstream_dns = \"{addr}\"\nhost_ports_forward = false");
+    let cfg = write_cfg(&dir, addr, &top, "");
+    let closed = "s = socket.create_connection(('203.0.113.1', 9)); time.sleep(0.3); s.close()";
+    let reset = "s = socket.create_connection(('203.0.113.1', 9)); time.sleep(0.3)\n\
+                 s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0)); s.close()";
+    let dns = "s = socket.create_connection(('8.8.8.8', 53))\n\
+               q = struct.pack('>HHHHHH', 1, 0x0100, 1, 0, 0, 0) + b'\\x07example\\x03com\\x00' + struct.pack('>HH', 16, 1)\n\
+               s.sendall(struct.pack('>H', len(q)) + q); time.sleep(0.3)";
+    for what in [closed, reset, dns] {
+        let script = format!("import socket, struct, time\n{what}\nprint(time.monotonic(), flush=True)\n");
+        let out = run(&cfg, &[], &["python3", "-c", &script], &[]);
+        let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+        assert_eq!(out.code, 0, "{}", out.dump());
+        let late = now.tv_sec as f64 + now.tv_nsec as f64 / 1e9 - out.stdout.trim().parse::<f64>().unwrap();
+        assert!(late < 1.0, "{late} s later\n{what}\n{}", out.dump());
+        assert!(!out.stderr.contains("had not passed on"), "{}", out.dump());
+    }
+}
+
+/// Ctrl+C while the last data is being delivered: no more waiting, but what
+/// was cut off must not look complete, and the program did end by itself.
+#[test]
+fn a_signal_during_the_last_delivery_cuts_it_off_visibly() {
+    require!("python3");
+    let dir = tmp_dir("last-words-ctrl-c");
+    let cfg = write_cfg(&dir, "127.0.0.1:1".parse().unwrap(), "", "");
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let t = std::thread::spawn(move || l.accept().unwrap().0);
+    let script = format!(
+        "import os, socket\n\
+         s = socket.create_connection(('127.0.0.1', {port})); s.settimeout(1)\n\
+         try: s.sendall(bytes(100_000_000))\n\
+         except TimeoutError: os._exit(3)\n"
+    );
+    let (mut child, log) = spawn_bg(&cfg, &["python3", "-c", &script]);
+    wait_for("the program's end", || log.lock().unwrap().contains("program exited"));
+    std::thread::sleep(Duration::from_millis(200));
+    let start = Instant::now();
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    assert_eq!(child.wait().unwrap().code(), Some(3), "{}", log.lock().unwrap());
+    assert!(start.elapsed() < Duration::from_secs(1), "{}", log.lock().unwrap());
+    let mut c = t.join().unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let e = std::io::copy(&mut c, &mut std::io::sink()).expect_err("a clean end");
+    assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset);
+}
+
+/// The program may connect, send and end before proxytun gets to accept the
+/// connection. Here it cannot accept for a while, having no fd free.
+#[test]
+fn a_last_connection_not_accepted_yet_is_still_delivered() {
+    require!("python3");
+    let dir = tmp_dir("last-connection");
+    let cfg = write_cfg(&dir, "127.0.0.1:1".parse().unwrap(), "", "");
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let script = format!(
+        "import os, socket, time\n\
+         while not os.path.exists('{}/go'): time.sleep(0.02)\n\
+         socket.create_connection(('127.0.0.1', {port})).sendall(b'last words')\n",
+        dir.display()
+    );
+    let (mut child, log) = spawn_bg(&cfg, &["python3", "-c", &script]);
+    wait_for("the agent", || agent_of(child.id()).is_some());
+    wait_for("the start", || log.lock().unwrap().contains("namespace up"));
+    let before = set_soft_limit(child.id(), libc::RLIMIT_NOFILE, 3);
+    std::fs::write(dir.join("go"), "").unwrap();
+    // The agent is ended once the program's tree is gone: all that is left is the delivery.
+    wait_for("the end of the program's tree", || agent_of(child.id()).is_none());
+    set_soft_limit(child.id(), libc::RLIMIT_NOFILE, before);
+    l.set_nonblocking(true).unwrap();
+    let mut c = None;
+    wait_for("the connection", || {
+        c = l.accept().ok();
+        c.is_some() || child.try_wait().unwrap().is_some()
+    });
+    let (mut c, _) = c.unwrap_or_else(|| panic!("lost\n{}", log.lock().unwrap()));
+    c.set_nonblocking(false).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut got = String::new();
+    c.read_to_string(&mut got).unwrap();
+    assert_eq!(got, "last words");
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]

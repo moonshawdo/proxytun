@@ -73,6 +73,7 @@ Key points (for the design rationale see [DESIGN.md section 3](../DESIGN_en.md#3
   but leaves it for the kernel to close on exit. When the helper fails it SIGKILLs the program side but does not wait for it.
 - **Identity comes only from the kernel.** The program's uid and gid come from the socket's `SO_PEERCRED`, its supplementary groups from the creator's `/proc/<pid>/status`; nothing the request claims about itself is trusted.
   The socket's creator must be an ancestor process of the helper (still alive, its pid not reused), otherwise the helper disconnects at once without sending any message; it must also belong to `SUDO_UID` and not be root, otherwise the helper replies with one error and exits.
+  The checks read `/proc` by pid, so with a `/proc` of another pid namespace (`unshare --pid` without `--mount-proc`) the helper refuses outright.
 - **The request is rechecked item by item**: fake IP range /8–/22; the process group must be the caller's own; forwarded addresses must be loopback, ports neither 0 nor 53, no duplicates, at most 250;
   umask at most 0777; at most 249 inherited fds, numbers at least 3 and below 2^20, no duplicates.
 - **Timeouts.** If the client says nothing for 10 seconds, the helper exits; waiting for the program side's report adds at most 5 more seconds (by then it is the user's process, and the user can stop it);

@@ -16,22 +16,40 @@ pub fn proc_stat(pid: libc::pid_t) -> Option<ProcStat> {
     parse_stat(&String::from_utf8_lossy(&stat))
 }
 
-/// The process group of `pid`.
+/// The process group of `pid`. From the kernel, not /proc, whose pids may be
+/// others (see `own_pid`).
 pub fn pgrp_of(pid: libc::pid_t) -> Option<libc::pid_t> {
-    proc_stat(pid).map(|s| s.pgrp)
+    // SAFETY: plain syscall.
+    let pgrp = unsafe { libc::getpgid(pid) };
+    (pgrp >= 0).then_some(pgrp)
 }
 
 /// The children of `pid`, zombies included (those /proc shows us: with
-/// `hidepid`, other users' and non-dumpable ones are missing). Empty if /proc
-/// cannot be read.
-pub fn children_of(pid: libc::pid_t) -> Vec<libc::pid_t> {
-    let Ok(all) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    all.flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse().ok())
-        .filter(|&p| proc_stat(p).is_some_and(|s| s.ppid == pid))
-        .collect()
+/// `hidepid`, other users' and non-dumpable ones are missing). All pids are
+/// /proc's own (see `own_pid`). An error where one may have been missed.
+pub fn children_of(pid: libc::pid_t) -> std::io::Result<Vec<libc::pid_t>> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc")? {
+        let Some(p) = e?.file_name().to_str().and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        match std::fs::read(format!("/proc/{p}/stat")) {
+            Ok(stat) if parse_stat(&String::from_utf8_lossy(&stat)).is_some_and(|s| s.ppid == pid) => out.push(p),
+            Ok(_) => {}
+            // Out of fds or memory says nothing about `p`; else it has ended, or is hidden.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM)) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(out)
+}
+
+/// The calling process's pid as /proc has it: another one than getpid's where
+/// /proc is an outer pid namespace's (`unshare --pid` without `--mount-proc`).
+pub fn own_pid() -> std::io::Result<libc::pid_t> {
+    let link = std::fs::read_link("/proc/self")?;
+    let pid = link.to_str().and_then(|p| p.parse().ok());
+    pid.ok_or_else(|| std::io::ErrorKind::InvalidData.into())
 }
 
 /// "pid (comm) state ppid pgrp session ...": comm may hold spaces and
@@ -67,7 +85,7 @@ mod tests {
                 libc::prctl(libc::PR_SET_NAME, c"my\xe6\x9c".as_ptr());
                 libc::syscall(libc::SYS_gettid) as libc::pid_t
             };
-            assert_eq!(pgrp_of(tid), Some(unsafe { libc::getpgrp() }));
+            assert_eq!(proc_stat(tid).unwrap().pgrp, unsafe { libc::getpgrp() });
         })
         .join()
         .unwrap();
@@ -84,8 +102,6 @@ mod tests {
             })
         );
         assert_eq!(parse_stat("garbage"), None);
-        let me = std::process::id() as libc::pid_t;
-        assert_eq!(pgrp_of(me), Some(unsafe { libc::getpgrp() }));
     }
 
     #[test]
