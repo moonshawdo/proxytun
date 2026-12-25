@@ -31,6 +31,10 @@ pub const TUN_NAME: &CStr = c"tun0";
 /// Packets only travel between the namespace's kernel and proxytun, never
 /// over a real link: the bigger they are, the fewer we handle.
 pub const MTU: u32 = 65520;
+/// Packets the TUN device holds for us; the default 500 is less than one for
+/// each connection there may be. What finds no room is lost: a SYN is sent
+/// again a second later, a reset never, and its relay goes on waiting.
+const QUEUE_LEN: u32 = 2 * crate::state::MAX_RELAYS as u32;
 
 /// proxytun's own addresses, in the last /24 of `fake_ip_range`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,6 +370,8 @@ fn configure(range: Ipv4Net) -> Result<(OwnedFd, TcpListener)> {
     netcfg::link_up(c"lo").context("bring lo up")?;
     let tun = netcfg::create_tun(TUN_NAME)?;
     netcfg::set_addr(TUN_NAME, addrs.tun, Addrs::PREFIX, MTU).context("configure tun0")?;
+    // Only fewer connections at once go smoothly without it: no reason not to run.
+    let _ = netcfg::set_queue_len(TUN_NAME, QUEUE_LEN);
     netcfg::link_up(TUN_NAME)?;
     netcfg::default_route(TUN_NAME)?;
     raise_somaxconn();

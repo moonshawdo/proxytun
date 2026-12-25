@@ -82,12 +82,13 @@ mod tests {
         }
         let (r, w) = pipe().unwrap();
         // SAFETY: plain syscall.
-        let waiting = unsafe { libc::pthread_self() };
+        // (As a number: on musl it is a pointer, which is not `Send`.)
+        let waiting = unsafe { libc::pthread_self() } as usize;
         let t = std::thread::spawn(move || {
             for _ in 0..5 {
                 std::thread::sleep(Duration::from_millis(50));
                 // SAFETY: the test thread is still waiting below, or about to join us.
-                unsafe { libc::pthread_kill(waiting, libc::SIGWINCH) };
+                unsafe { libc::pthread_kill(waiting as libc::pthread_t, libc::SIGWINCH) };
             }
             // SAFETY: plain write of one byte to our own pipe.
             unsafe { libc::write(w.as_raw_fd(), b"x".as_ptr().cast(), 1) };

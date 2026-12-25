@@ -57,7 +57,7 @@ proxytun(主机网络，普通用户)
 | 层 | 选型 |
 |---|---|
 | 语言 | Rust 2021(在 Rust 1.99 上开发和测试，更低版本未验证),Linux x86-64 |
-| 流量捕获 | 网络 + 挂载命名空间(能用时加 user namespace)、TUN 设备、用户态地址改写，由内核 TCP 栈终止连接;用 ioctl 配网，不依赖 `ip` 命令和 netlink |
+| 流量捕获 | 网络 + 挂载命名空间(能用时加 user namespace)、TUN 设备、用户态地址改写，由内核 TCP 栈终止连接;用 ioctl 配网(队列长度用 netlink),不依赖 `ip` 命令 |
 | 异步 | `tokio`(中继、DNS、健康探测、信号);TUN 收发在独立的 `tun` 线程上 |
 | DNS 报文 | `hickory-proto` 0.24 |
 | 系统调用 | `nix`、`libc` |

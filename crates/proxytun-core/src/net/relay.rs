@@ -39,7 +39,12 @@ pub async fn route(live: &Live, traffic: &Traffic, inbound: TcpStream, pending: 
     // never sniffed, so never copied).
     let mut sniffed = None;
     if !passthrough {
-        if let Some(domain) = maybe_sniff(&inbound, &target, &live.sniff, &live.policy).await {
+        let name = tokio::select! {
+            biased;
+            name = maybe_sniff(&inbound, &target, &live.sniff, &live.policy) => name,
+            _ = async { traffic.program_gone().await; tokio::time::sleep(SNIFF_AFTER_END).await } => None,
+        };
+        if let Some(domain) = name {
             tracing::debug!(ip = ?target, %domain, "recovered hostname from the first bytes");
             sniffed = Some(Target::Domain(domain, target.port()));
         }
@@ -105,6 +110,10 @@ pub async fn route(live: &Live, traffic: &Traffic, inbound: TcpStream, pending: 
     };
     finish(inbound, out, traffic, start, dial, &via, false).await
 }
+
+/// How much longer to look for a hostname once the program has ended: what it
+/// sent arrives in no time, no more will come, and it is still to be delivered.
+const SNIFF_AFTER_END: Duration = Duration::from_millis(300);
 
 /// Notice a dead path to the proxy or target, which nothing else would: the
 /// program's own keepalives are answered by our listener, right next to it.

@@ -30,7 +30,7 @@ flowchart TD
   (both `comm` and the command line), so `pkill proxytun`, `killall proxytun` and `pidof proxytun` do not pick it.
   When proxytun is pid 1 of its pid namespace (a container without `--init`) or was made a subreaper beforehand, the orphaned witness is reparented back to it, so after the program is reaped
   proxytun closes the witness's pipe so that it exits and is reaped.
-- **The port agent** (`port-agent`) is double-forked too, but stays in the namespace, in a session of its own, with every signal blocked. It is reparented to proxytun, which ends it once the program is reaped and no other child is to be seen (under `hidepid` the agent itself is not visible in `/proc` either; when `/proc` cannot be read, the kernel is asked instead), so it does not affect "waiting for the whole tree".
+- **The port agent** (`port-agent`) is double-forked too, but stays in the namespace, in a session of its own, with every signal blocked. It is reparented to proxytun, which ends it once the program is reaped and no other child is to be seen (the list of children is the kernel's, which `hidepid` does not affect), so it does not affect "waiting for the whole tree".
 - **Under sudo `use_pty`** the program has left sudo's session and runs in its own session and process group, not in G (section 5).
 
 ### 6.2 Signals

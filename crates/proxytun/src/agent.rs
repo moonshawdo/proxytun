@@ -168,11 +168,15 @@ fn serve_one(sock: &OwnedFd) -> Result<()> {
             "socket" => tcp_socket(addr),
             _ => bail!("no question of ours"),
         });
+    let refuse = |code: i32| send_with_fds(sock, format!("err {code}").as_bytes(), &[]);
     match made {
-        Ok(fd) => send_with_fds(sock, b"ok", &[fd.as_raw_fd()]),
+        // The kernel may refuse to pass it (out of memory, too many of the user's fds under
+        // way): no reason to end. With proxytun gone the second message fails too.
+        Ok(fd) => send_with_fds(sock, b"ok", &[fd.as_raw_fd()])
+            .or_else(|e| refuse(e.downcast_ref().map_or(libc::EIO, |e: &nix::errno::Errno| *e as i32))),
         Err(e) => {
             let code = e.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error());
-            send_with_fds(sock, format!("err {}", code.unwrap_or(libc::EINVAL)).as_bytes(), &[])
+            refuse(code.unwrap_or(libc::EINVAL))
         }
     }
 }
@@ -299,10 +303,7 @@ impl Agent {
 
     /// End the agent unless we have another child: with the program reaped,
     /// all that remains of its tree descends from a child of ours (we are its
-    /// subreaper). The agent itself need not be in the list: non-dumpable, it
-    /// is hidden from us by a /proc mounted with `hidepid`, and waiting to see
-    /// it there would keep proxytun forever. A child hidden likewise (a setuid
-    /// program) is still waited for, only without the agent.
+    /// subreaper).
     pub fn end_if_last(&self) {
         // (Once it is reaped, its pid may be some other process's.)
         if !self.any_other_child() && is_our_child(self.pid) {
@@ -311,13 +312,20 @@ impl Agent {
         }
     }
 
-    /// Whether we have a child other than the agent, as far as can be seen.
+    /// Whether we have a child other than the agent.
     fn any_other_child(&self) -> bool {
-        use crate::procfs::{children_of, own_pid};
+        use crate::procfs::{children_of, listed_children, own_pid};
+        let any_but = |agent, ours: Vec<_>| ours.iter().any(|&p| p != agent);
+        // Twice, as the kernel's list may lack one while another ends.
+        if let (Some(agent), Ok(a), Ok(b)) = (self.in_proc, listed_children(), listed_children()) {
+            return any_but(agent, a) || any_but(agent, b);
+        }
         match (self.in_proc, own_pid().and_then(children_of)) {
-            (Some(agent), Ok(ours)) => ours.iter().any(|&p| p != agent),
-            // No fd free to read /proc with, or a /proc that does not have us in it (some
-            // other pid namespace's): ask the kernel about every pid there may be, which
+            // The agent is as hard to see as any (non-dumpable, hidden by `hidepid`): with it
+            // in the list, nobody is missing.
+            (Some(agent), Ok(ours)) if ours.contains(&agent) => any_but(agent, ours),
+            // /proc hides some, no fd is free to read it with, or it does not have us in it
+            // (some other pid namespace's): ask the kernel about every pid there may be, which
             // takes seconds at worst (4 million of them).
             _ => {
                 let max = std::fs::read_to_string("/proc/sys/kernel/pid_max");

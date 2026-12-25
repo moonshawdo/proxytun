@@ -1,10 +1,10 @@
 //! Network configuration inside the namespace with plain ioctls (no `ip`
-//! binary, no netlink): create the TUN device, give it an address and MTU,
+//! binary; netlink for the queue length only): create the TUN device, give it an address and MTU,
 //! bring links up, add the default route. Every ioctl here needs CAP_NET_ADMIN in
 //! the user namespace owning the network namespace, which the namespace
 //! creator has until it execs the program.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::ffi::CStr;
 use std::io::Error;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -112,6 +112,75 @@ pub fn set_addr(name: &CStr, ip: Ipv4Addr, prefix: u8, mtu: u32) -> Result<()> {
     ioctl(&s, libc::SIOCSIFNETMASK, &mut r as *mut _ as *mut _, "SIOCSIFNETMASK")?;
     r.ifr_ifru.ifru_mtu = mtu as libc::c_int;
     ioctl(&s, libc::SIOCSIFMTU, &mut r as *mut _ as *mut _, "SIOCSIFMTU")
+}
+
+/// Set how many packets a link may hold for its reader. By netlink: the ioctl
+/// (SIOCSIFTXQLEN) wants the host's CAP_NET_ADMIN, not just the namespace's.
+pub fn set_queue_len(name: &CStr, packets: u32) -> Result<()> {
+    /// struct nlmsghdr, struct ifinfomsg, then one struct rtattr with its value.
+    #[repr(C)]
+    struct Request {
+        head: libc::nlmsghdr,
+        family: u8,
+        pad: u8,
+        kind: u16,
+        index: libc::c_int,
+        flags: u32,
+        change: u32,
+        attr_len: u16,
+        attr: u16,
+        packets: u32,
+    }
+    // SAFETY: plain syscalls; the request is laid out as rtnetlink expects, and the answer
+    // (struct nlmsghdr, then the error as an int) read into a buffer of our own.
+    unsafe {
+        let index = libc::if_nametoindex(name.as_ptr()) as libc::c_int;
+        let request = Request {
+            head: libc::nlmsghdr {
+                nlmsg_len: std::mem::size_of::<Request>() as u32,
+                nlmsg_type: libc::RTM_NEWLINK,
+                nlmsg_flags: (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16,
+                nlmsg_seq: 1,
+                nlmsg_pid: 0,
+            },
+            family: libc::AF_UNSPEC as u8,
+            pad: 0,
+            kind: 0,
+            index,
+            flags: 0,
+            change: 0,
+            attr_len: 8,
+            attr: libc::IFLA_TXQLEN,
+            packets,
+        };
+        let fd = libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        );
+        if fd < 0 {
+            return Err(Error::last_os_error()).context("netlink socket");
+        }
+        let s = OwnedFd::from_raw_fd(fd);
+        let len = std::mem::size_of::<Request>();
+        if libc::send(s.as_raw_fd(), (&raw const request).cast(), len, 0) != len as isize {
+            return Err(Error::last_os_error()).context("RTM_NEWLINK");
+        }
+        // The kernel has handled it, and answered, by the time send returns.
+        let mut answer = [0i32; 64];
+        let n = libc::recv(
+            s.as_raw_fd(),
+            answer.as_mut_ptr().cast(),
+            std::mem::size_of_val(&answer),
+            libc::MSG_DONTWAIT,
+        );
+        let head = std::mem::size_of::<libc::nlmsghdr>();
+        ensure!(n >= (head + 4) as isize, "RTM_NEWLINK: no answer");
+        match answer[head / 4] {
+            0 => Ok(()),
+            e => Err(Error::from_raw_os_error(-e)).context("RTM_NEWLINK"),
+        }
+    }
 }
 
 /// Route everything without a more specific route through `dev`.

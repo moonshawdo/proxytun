@@ -13,6 +13,8 @@ one here.
 
 - What the program sent just before it ended is delivered before proxytun exits, for 2
   seconds at most; a connection cut off then ends in a reset, not in a clean end.
+- Bursts of several hundred connections opened or closed at once no longer lose packets,
+  which delayed new connections by a second and could leave closed ones hanging.
 - `kill <proxytun>` reaches the program even when no more processes or threads can be
   created for the user (`ulimit -u`).
 - In a pid namespace with the outer one's `/proc` (`unshare --pid` without

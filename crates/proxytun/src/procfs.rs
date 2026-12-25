@@ -24,6 +24,14 @@ pub fn pgrp_of(pid: libc::pid_t) -> Option<libc::pid_t> {
     (pgrp >= 0).then_some(pgrp)
 }
 
+/// Our children as the kernel lists them (its CONFIG_PROC_CHILDREN), whatever
+/// `hidepid` hides. The main thread's, which starts them all and is given the
+/// orphans. Pids are /proc's own, as in `children_of`.
+pub fn listed_children() -> std::io::Result<Vec<libc::pid_t>> {
+    let list = std::fs::read_to_string(format!("/proc/self/task/{}/children", own_pid()?))?;
+    Ok(list.split_whitespace().filter_map(|p| p.parse().ok()).collect())
+}
+
 /// The children of `pid`, zombies included (those /proc shows us: with
 /// `hidepid`, other users' and non-dumpable ones are missing). All pids are
 /// /proc's own (see `own_pid`). An error where one may have been missed.

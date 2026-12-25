@@ -57,7 +57,7 @@ How it works (with a primer, flow diagrams and a description of each module): [d
 | Layer | Choice |
 |---|---|
 | Language | Rust 2021 (developed and tested on Rust 1.99; older versions unverified), Linux x86-64 |
-| Traffic capture | Network + mount namespaces (plus a user namespace when available), a TUN device, user-space address rewriting, connections terminated by the kernel TCP stack; networking configured with ioctl, no dependency on the `ip` command or netlink |
+| Traffic capture | Network + mount namespaces (plus a user namespace when available), a TUN device, user-space address rewriting, connections terminated by the kernel TCP stack; networking configured with ioctl (netlink for the queue length), no dependency on the `ip` command |
 | Async | `tokio` (relay, DNS, health probes, signals); TUN I/O on a dedicated `tun` thread |
 | DNS messages | `hickory-proto` 0.24 |
 | System calls | `nix`, `libc` |

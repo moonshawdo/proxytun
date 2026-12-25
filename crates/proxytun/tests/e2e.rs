@@ -3912,35 +3912,45 @@ fn under_sudo_a_low_port_survives_a_restart_of_the_hosts_service() {
 /// still end with the program's tree, and not before it.
 #[test]
 fn the_port_agent_does_not_keep_proxytun_where_proc_hides_it() {
-    require_centos7!("timeout");
+    require_centos7!("timeout", "python3");
     let dir = shared_dir("agent-hidepid");
     let cfg = write_cfg(&dir, "127.0.0.1:1".parse().unwrap(), LATE_PORTS, "");
-    for hidepid in [1, 2] {
+    // In sudo mode the program's processes can be hidden as well; without, its user namespace
+    // is ours, and we see them.
+    let sudo = "echo 0 > /proc/sys/user/max_user_namespaces && PATH=\"$SUDO_DIR:$PATH\"";
+    let sudo_dir = fake_sudo_dir().expect("fake sudo builds");
+    for (hidepid, mode) in [(1, "true"), (2, "true"), (1, sudo), (2, sudo)] {
         let mut cmd = Command::new("unshare");
         cmd.args(["--user", "--map-auto", "--map-root-user", "--pid", "--fork", "--mount"]);
         cmd.args(["--", "sh", "-c"]);
         cmd.arg(format!(
-            "mount -t proc -o hidepid={hidepid} proc /proc && \
+            "mount -t proc -o hidepid={hidepid} proc /proc && {mode} && \
              exec timeout -k 2 15 setpriv --reuid=1000 --regid=1000 --clear-groups -- \"$@\""
         ));
         cmd.arg("sh").arg(BIN).arg("-c").arg(&cfg);
-        // It leaves a process behind, for longer than the agent takes to be missed.
-        cmd.args(["--", "sh", "-c", "sleep 2.5 & exit 7"]);
+        // It leaves a process behind, for longer than the agent takes to be missed: one /proc
+        // hides as well (non-dumpable, as ssh-agent is).
+        let hidden = "import ctypes, time; ctypes.CDLL(None).prctl(4, 0); time.sleep(3.5)";
+        cmd.args(["--", "sh", "-c", "python3 -I -c \"$0\" & sleep 1; exit 7", hidden]);
         let start = Instant::now();
-        let out = run_cmd(cmd, &[]);
-        assert_eq!(out.code, 7, "hidepid={hidepid}\n{}", out.dump());
+        let out = run_cmd(cmd, &[("SUDO_DIR", sudo_dir.to_str().unwrap())]);
+        assert_eq!(out.code, 7, "hidepid={hidepid} {mode}\n{}", out.dump());
         assert!(start.elapsed() > Duration::from_secs(2), "{}", out.dump());
-        assert!(!out.stderr.contains("not noticed"), "ended too early\n{}", out.dump());
+        assert!(
+            !out.stderr.contains("not noticed"),
+            "ended too early, hidepid={hidepid} {mode}\n{}",
+            out.dump()
+        );
     }
 }
 
 /// Set the soft limit `which` of a running process; returns the one before.
-fn set_soft_limit(pid: u32, which: libc::__rlimit_resource_t, soft: u64) -> u64 {
+fn set_soft_limit(pid: u32, which: libc::c_int, soft: u64) -> u64 {
     unsafe {
         let mut l: libc::rlimit = std::mem::zeroed();
-        assert_eq!(libc::prlimit(pid as i32, which, std::ptr::null(), &mut l), 0);
+        assert_eq!(libc::prlimit(pid as i32, which as _, std::ptr::null(), &mut l), 0);
         let before = std::mem::replace(&mut l.rlim_cur, soft);
-        assert_eq!(libc::prlimit(pid as i32, which, &l, std::ptr::null_mut()), 0);
+        assert_eq!(libc::prlimit(pid as i32, which as _, &l, std::ptr::null_mut()), 0);
         before
     }
 }
@@ -3990,25 +4000,25 @@ fn running_out_of_fds_for_a_while_does_not_end_port_forwarding() {
     let said = |what: String| log.lock().unwrap().contains(&what);
 
     // More host ports than fds left.
-    let before = set_soft_limit(child.id(), libc::RLIMIT_NOFILE, 40);
+    let before = set_soft_limit(child.id(), libc::RLIMIT_NOFILE as _, 40);
     let _on_host: Vec<_> = ours.iter().map(|a| TcpListener::bind(a).unwrap()).collect();
     wait_for("no fd being left", || said("Too many open files".into()));
-    set_soft_limit(child.id(), libc::RLIMIT_NOFILE, before);
+    set_soft_limit(child.id(), libc::RLIMIT_NOFILE as _, before);
     wait_for("the rest being opened", || {
         ours.iter().all(|a| said(format!("host port reachable inside: {a}\n")))
     });
 
     // None at all as the program ends: /proc cannot be read.
-    set_soft_limit(child.id(), libc::RLIMIT_NOFILE, 3);
+    set_soft_limit(child.id(), libc::RLIMIT_NOFILE as _, 3);
     std::fs::write(dir.join("leave"), "").unwrap();
     wait_for("the program's end", || said("program exited".into()));
     std::thread::sleep(Duration::from_millis(1500));
-    set_soft_limit(child.id(), libc::RLIMIT_NOFILE, before);
+    set_soft_limit(child.id(), libc::RLIMIT_NOFILE as _, before);
     assert!(fetch(port).is_some(), "{}", log.lock().unwrap());
     assert!(!said("not noticed".into()), "{}", log.lock().unwrap());
 
     // Nor does it keep proxytun once that has ended too.
-    set_soft_limit(child.id(), libc::RLIMIT_NOFILE, 3);
+    set_soft_limit(child.id(), libc::RLIMIT_NOFILE as _, 3);
     std::fs::write(dir.join("stop"), "").unwrap();
     std::fs::write(dir.join("end"), "").unwrap();
     wait_for("proxytun's end", || child.try_wait().unwrap().is_some());
@@ -4086,7 +4096,7 @@ fn sigterm_reaches_the_program_when_no_thread_can_be_started() {
     let (mut child, log) = spawn_bg(&cfg, &["python3", "-c", &script]);
     wait_for("the program", || dir.join("up").exists());
     // (Root is not held to it: nothing to see there.)
-    set_soft_limit(child.id(), libc::RLIMIT_NPROC, 1);
+    set_soft_limit(child.id(), libc::RLIMIT_NPROC as _, 1);
     // tokio's threads end after 10 s without work by default.
     std::thread::sleep(Duration::from_secs(12));
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
@@ -4179,6 +4189,13 @@ fn what_nobody_takes_does_not_hold_proxytun_and_ends_in_a_reset() {
     assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset);
 }
 
+/// Python's time.monotonic().
+fn monotonic() -> f64 {
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    now.tv_sec as f64 + now.tv_nsec as f64 / 1e9
+}
+
 /// Nothing is left to deliver: a proxy or resolver that does not answer must
 /// not hold up the end.
 #[test]
@@ -4199,10 +4216,8 @@ fn a_connection_the_program_gave_up_on_does_not_hold_up_the_end() {
     for what in [closed, reset, dns] {
         let script = format!("import socket, struct, time\n{what}\nprint(time.monotonic(), flush=True)\n");
         let out = run(&cfg, &[], &["python3", "-c", &script], &[]);
-        let mut now: libc::timespec = unsafe { std::mem::zeroed() };
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
         assert_eq!(out.code, 0, "{}", out.dump());
-        let late = now.tv_sec as f64 + now.tv_nsec as f64 / 1e9 - out.stdout.trim().parse::<f64>().unwrap();
+        let late = monotonic() - out.stdout.trim().parse::<f64>().unwrap();
         assert!(late < 1.0, "{late} s later\n{what}\n{}", out.dump());
         assert!(!out.stderr.contains("had not passed on"), "{}", out.dump());
     }
@@ -4255,11 +4270,11 @@ fn a_last_connection_not_accepted_yet_is_still_delivered() {
     let (mut child, log) = spawn_bg(&cfg, &["python3", "-c", &script]);
     wait_for("the agent", || agent_of(child.id()).is_some());
     wait_for("the start", || log.lock().unwrap().contains("namespace up"));
-    let before = set_soft_limit(child.id(), libc::RLIMIT_NOFILE, 3);
+    let before = set_soft_limit(child.id(), libc::RLIMIT_NOFILE as _, 3);
     std::fs::write(dir.join("go"), "").unwrap();
     // The agent is ended once the program's tree is gone: all that is left is the delivery.
     wait_for("the end of the program's tree", || agent_of(child.id()).is_none());
-    set_soft_limit(child.id(), libc::RLIMIT_NOFILE, before);
+    set_soft_limit(child.id(), libc::RLIMIT_NOFILE as _, before);
     l.set_nonblocking(true).unwrap();
     let mut c = None;
     wait_for("the connection", || {
@@ -4273,6 +4288,130 @@ fn a_last_connection_not_accepted_yet_is_still_delivered() {
     c.read_to_string(&mut got).unwrap();
     assert_eq!(got, "last words");
     assert!(child.wait().unwrap().success());
+}
+
+/// The kernel may refuse to pass an fd for a while (here: too many of the
+/// user's are under way): that port has to wait, the others go on.
+#[test]
+fn a_socket_that_cannot_be_passed_on_does_not_end_the_agent() {
+    use std::os::fd::AsRawFd;
+    let dir = tmp_dir("agent-refused");
+    let cfg = write_cfg(&dir, "127.0.0.1:1".parse().unwrap(), LATE_PORTS, "");
+    let (mut child, log) = spawn_bg(
+        &cfg,
+        &[
+            "sh",
+            "-c",
+            "while [ ! -e \"$0/end\" ]; do sleep 0.1; done",
+            dir.to_str().unwrap(),
+        ],
+    );
+    let said = |what: &str| log.lock().unwrap().contains(what);
+    wait_for("the start", || said("namespace up"));
+    let agent = agent_of(child.id()).expect("the agent") as u32;
+
+    // Sent and not received: under way, more than the agent may have open.
+    let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut control = [0u64; 32];
+    unsafe {
+        let mut m: libc::msghdr = std::mem::zeroed();
+        let mut iov = libc::iovec {
+            iov_base: b"x".as_ptr() as *mut _,
+            iov_len: 1,
+        };
+        (m.msg_iov, m.msg_iovlen) = (&mut iov, 1);
+        m.msg_control = control.as_mut_ptr().cast();
+        m.msg_controllen = libc::CMSG_SPACE(40) as _;
+        let c = libc::CMSG_FIRSTHDR(&m);
+        ((*c).cmsg_level, (*c).cmsg_type) = (libc::SOL_SOCKET, libc::SCM_RIGHTS);
+        (*c).cmsg_len = libc::CMSG_LEN(40) as _;
+        libc::CMSG_DATA(c)
+            .cast::<[i32; 10]>()
+            .write_unaligned([a.as_raw_fd(); 10]);
+        assert_eq!(libc::sendmsg(a.as_raw_fd(), &m, 0), 1);
+    }
+    let before = set_soft_limit(agent, libc::RLIMIT_NOFILE as _, 4);
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    wait_for("the refusal", || {
+        said(&format!("host port {addr} not reachable inside"))
+    });
+    set_soft_limit(agent, libc::RLIMIT_NOFILE as _, before);
+    wait_for("the port", || said(&format!("host port reachable inside: {addr}\n")));
+    assert!(!said("not noticed"), "{}", log.lock().unwrap());
+    std::fs::write(dir.join("end"), "").unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+/// A burst of packets (here a reset for each connection of a program that is
+/// killed) must fit in the TUN device's queue: a reset lost there is not sent
+/// again, and proxytun would wait for what the program will never send.
+#[test]
+fn a_program_killed_with_many_connections_does_not_hold_up_the_end() {
+    require!("python3");
+    let Some(ip) = host_ip() else {
+        eprintln!("SKIP: no address other than loopback");
+        return;
+    };
+    let dir = tmp_dir("many-resets");
+    let l = TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        // Something the program leaves unread: it ends in resets.
+        let mut held = Vec::new();
+        while let Ok((mut c, _)) = l.accept() {
+            let _ = c.write_all(&[b'x'; 100]);
+            held.push(c);
+        }
+    });
+    let top = format!("localnet = [\"{ip}/32\"]\nhost_ports_forward = false");
+    let cfg = write_cfg(&dir, "127.0.0.1:1".parse().unwrap(), &top, "");
+    let script = format!(
+        "import os, signal, socket, time\n\
+         held = [socket.create_connection(('{ip}', {port})) for _ in range(900)]\n\
+         time.sleep(1); print(time.monotonic(), flush=True); os.kill(os.getpid(), signal.SIGKILL)\n"
+    );
+    let out = run(&cfg, &[], &["python3", "-c", &script], &[]);
+    let late = monotonic()
+        - out
+            .stdout
+            .trim()
+            .parse::<f64>()
+            .unwrap_or_else(|_| panic!("{}", out.stderr));
+    assert_eq!(out.code, -libc::SIGKILL);
+    assert!(!out.stderr.contains("had not passed on"), "{late} s later");
+    assert!(late < 1.5, "{late} s later");
+}
+
+/// Long waits for a hostname in the first bytes are not for a program that
+/// has ended: what it sent would not get through in time.
+#[test]
+fn an_unfinished_first_packet_is_delivered_after_the_programs_end() {
+    require!("python3");
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dir = tmp_dir("half-hello");
+    // As the proxy: takes the CONNECT, then what comes.
+    let addr = l.local_addr().unwrap();
+    let t = std::thread::spawn(move || {
+        for c in l.incoming() {
+            let mut c = c.unwrap();
+            if !read_head(&mut c).is_some_and(|h| h.starts_with("CONNECT")) {
+                continue; // a health probe
+            }
+            c.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).unwrap();
+            return got;
+        }
+        unreachable!()
+    });
+    let cfg = write_cfg_kind(&dir, "http", addr, "sniff_timeout_ms = 8000", "");
+    let script =
+        "import socket; socket.create_connection(('203.0.113.1', 80)).sendall(b'GET / HTTP/1.1\\r\\nX-Half: ')";
+    let out = run(&cfg, &[], &["python3", "-c", script], &[]);
+    assert_eq!(out.code, 0, "{}", out.dump());
+    assert!(!out.stderr.contains("had not passed on"), "{}", out.dump());
+    assert_eq!(t.join().unwrap(), b"GET / HTTP/1.1\r\nX-Half: ");
 }
 
 #[test]

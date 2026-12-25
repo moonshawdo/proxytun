@@ -30,7 +30,7 @@ flowchart TD
   (`comm` 与命令行都改),所以 `pkill proxytun`、`killall proxytun`、`pidof proxytun` 不会选中它。
   proxytun 是 pid 命名空间的 1 号进程(容器没加 `--init`)或预先被设为 subreaper 时，孤儿见证会被过继回来，所以程序被回收后
   proxytun 关闭见证的管道，让它退出、被回收。
-- **端口代理**(`port-agent`)也是 double-fork 出来的，但留在命名空间里、在自己的会话中，屏蔽所有信号。它过继给 proxytun;程序被回收后，proxytun 看不到别的子进程时将其结束(`hidepid` 下它自己在 `/proc` 里也看不到;`/proc` 读不了时改问内核)，所以不影响"等整棵树"。
+- **端口代理**(`port-agent`)也是 double-fork 出来的，但留在命名空间里、在自己的会话中，屏蔽所有信号。它过继给 proxytun;程序被回收后，proxytun 看不到别的子进程时将其结束(子进程列表取自内核，不受 `hidepid` 影响)，所以不影响"等整棵树"。
 - **sudo `use_pty` 下**程序离开了 sudo 的会话，在自己的会话和进程组里运行，不在 G 里(第 5 节)。
 
 ### 6.2 信号

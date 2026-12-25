@@ -171,7 +171,12 @@ pub fn run(args: Args) -> Result<Exit> {
     let (child, ns, by_sudo) = spawn_program(&setup, args.no_sudo)?;
     // Only after the fork, so the program keeps the original open-file limit.
     let soft = raise_fd_limit();
-    let max_ports = ns.forwards.len() + later_ports(soft);
+    let later = if host_ports || program_ports {
+        later_ports(soft)
+    } else {
+        0
+    };
+    let max_ports = ns.forwards.len() + later;
     let relays = relay_capacity(soft, max_ports);
     // A caller that ignores SIGCHLD (that survives exec) would have the kernel
     // reap our children unasked, the program's exit status with them. The
