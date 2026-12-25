@@ -327,28 +327,20 @@ impl Agent {
         }
     }
 
-    /// Whether we have a child other than the agent.
+    /// Whether we have a child other than the agent: the kernel is asked, as
+    /// what the rest of /proc shows may be other pids or not all (`hidepid`).
     fn any_other_child(&self) -> bool {
-        use crate::procfs::{children_of, listed_children, own_pid};
-        let any_but = |agent, ours: Vec<_>| ours.iter().any(|&p| p != agent);
+        use crate::procfs::listed_children;
         // Twice, as the kernel's list may lack one while another ends.
         if let (Some(agent), Ok(a), Ok(b)) = (self.in_proc, listed_children(), listed_children()) {
-            return any_but(agent, a) || any_but(agent, b);
+            return a.iter().chain(&b).any(|&p| p != agent);
         }
-        match (self.in_proc, own_pid().and_then(children_of)) {
-            // The agent is as hard to see as any (non-dumpable, hidden by `hidepid`): with it
-            // in the list, nobody is missing.
-            (Some(agent), Ok(ours)) if ours.contains(&agent) => any_but(agent, ours),
-            // /proc hides some, no fd is free to read it with, or it does not have us in it
-            // (some other pid namespace's): ask the kernel about every pid there may be, which
-            // takes seconds at worst (4 million of them).
-            _ => {
-                let max = std::fs::read_to_string("/proc/sys/kernel/pid_max");
-                // Unreadable: the highest it can be set to.
-                let max = max.ok().and_then(|m| m.trim().parse().ok()).unwrap_or(1 << 22);
-                (1..=max).any(|p| p != self.pid && is_our_child(p))
-            }
-        }
+        // No such list, or no fd free to read it with: every pid there may be, one by one,
+        // which takes seconds at worst (4 million of them).
+        let max = std::fs::read_to_string("/proc/sys/kernel/pid_max");
+        // Unreadable: the highest it can be set to.
+        let max = max.ok().and_then(|m| m.trim().parse().ok()).unwrap_or(1 << 22);
+        (1..=max).any(|p| p != self.pid && is_our_child(p))
     }
 }
 

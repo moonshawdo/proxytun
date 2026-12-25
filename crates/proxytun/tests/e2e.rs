@@ -4589,6 +4589,152 @@ fn a_restarted_host_service_is_reachable_despite_old_connections() {
     assert!(child.wait().unwrap().success(), "{}", log.lock().unwrap());
 }
 
+/// One side of `whose_a_port_is_in_every_combination`: takes the ports it is
+/// told to (argv: a directory, its name, `state:port ...`, `address:port ...`),
+/// starts its services on `serve`, and gives up what it took on `release`.
+const PY_PORT_SIDE: &str = r#"
+import os, socket, sys, time
+d, name, held, served = sys.argv[1:]
+def until(f):
+    while not os.path.exists(d + '/' + f): time.sleep(0.02)
+def bind(at, port):
+    ip = {'v4': '127.0.0.1', 'v6': '::1', 'any4': '0.0.0.0', 'dual': '::'}[at]
+    s = socket.socket(socket.AF_INET6 if ':' in ip else socket.AF_INET)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if at == 'dual': s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    s.bind((ip, port))
+    return s
+holds = []
+for state, port in (h.split(':') for h in held.split()):
+    if state == 'free': continue
+    how, at = state.split('-')
+    s = bind(at, int(port))
+    if how != 'bound': s.listen()
+    if how == 'left':
+        # A connection its service ended: TIME_WAIT on the port.
+        c = socket.create_connection(s.getsockname()[:2]); s.accept()[0].close(); c.recv(1); c.close(); s.close()
+    else: holds.append((how, s))
+open(d + '/held-' + name, 'w')
+until('serve')
+services = [bind(at, int(port)) for at, port in (s.split(':') for s in served.split())]
+for s in services: s.listen()
+until('release')
+for how, s in holds:
+    if how == 'bound': s.listen()  # must not have been lost
+for _, s in holds: s.close()
+open(d + '/released-' + name, 'w')
+until('end')
+"#;
+
+/// Every way one side may have a port, against every address the other side's
+/// service may listen on, in both directions. A port is left to whoever has
+/// it, whatever the address, and served once it has been free for a while.
+#[test]
+fn whose_a_port_is_in_every_combination() {
+    require!("python3");
+    if !have_ipv6_loopback() {
+        eprintln!("SKIP: no IPv6 on loopback");
+        return;
+    }
+    const STATES: [&str; 10] = [
+        "free",
+        "listen-v4",
+        "listen-v6",
+        "listen-any4",
+        "listen-dual",
+        "bound-v4",
+        "bound-v6",
+        "bound-any4",
+        "bound-dual",
+        "left-v4",
+    ];
+    // (What the service listens on, what is opened for it.)
+    let served = [
+        ("v4", &["127.0.0.1"][..]),
+        ("v6", &["[::1]"]),
+        ("any4", &["127.0.0.1"]),
+        ("dual", &["127.0.0.1", "[::1]"]),
+    ];
+    // Whether `ip` is opened at once for a service on `at`, the other side having the port so.
+    let at_once = |state: &str, at: &str, ip: &str| match state {
+        "free" => true,
+        // Known limitation: a port bound, not listened on, is in no table, and only binding the
+        // same address tells. (With `dual`, 127.0.0.1 is tried first, and then settles both.)
+        "bound-v4" | "bound-any4" => at == "v6",
+        "bound-v6" => ip == "127.0.0.1",
+        _ => false,
+    };
+    // Below the ports the kernel hands out to others meanwhile.
+    let mut ports = (21000u16..).filter(|p| TcpListener::bind(("::", *p)).is_ok());
+
+    let dir = tmp_dir("port-table");
+    // For each direction: (state, port) of one side, (address, port) of the other, and the
+    // lines expected at once and in the end.
+    let mut sides = Vec::new();
+    for said in [
+        "host port reachable inside: ",
+        "the program's port reachable on the host: ",
+    ] {
+        let (mut held, mut services, mut all) = (Vec::new(), Vec::new(), Vec::new());
+        let mut numbers = Vec::new();
+        for state in STATES {
+            for (at, ips) in served {
+                let port = ports.next().unwrap();
+                numbers.push(port);
+                held.push(format!("{state}:{port}"));
+                services.push(format!("{at}:{port}"));
+                all.extend(
+                    ips.iter()
+                        .map(|ip| (state, at, at_once(state, at, ip), format!("{said}{ip}:{port}\n"))),
+                );
+            }
+        }
+        sides.push((held.join(" "), services.join(" "), all, numbers));
+    }
+    let [(held_inside, on_host, into, into_ports), (held_on_host, inside, out_of, out_ports)] = &sides[..] else {
+        unreachable!()
+    };
+    // Each direction with ports of its own.
+    let top = format!("{LATE_PORTS}\nprogram_ports_exclude = {into_ports:?}\nhost_ports_exclude = {out_ports:?}");
+    let cfg = write_cfg(&dir, "127.0.0.1:1".parse().unwrap(), &top, "");
+    let d = dir.to_str().unwrap();
+    let mut host = Command::new("python3");
+    host.args(["-c", PY_PORT_SIDE, d, "host", held_on_host, on_host]);
+    let mut host = ChildGuard(host.spawn().unwrap());
+    let (mut child, log) = spawn_bg(&cfg, &["python3", "-c", PY_PORT_SIDE, d, "inside", held_inside, inside]);
+    let there = |f: &str| dir.join(f).exists();
+    wait_for("the ports being taken", || there("held-host") && there("held-inside"));
+    std::fs::write(dir.join("serve"), "").unwrap();
+
+    let all: Vec<_> = into.iter().chain(out_of).collect();
+    let said = |line: &str| log.lock().unwrap().contains(line);
+    // What differs from the table; `left` ports may have been seen taken, or not.
+    let wrong = || -> Vec<_> {
+        let differs = |c: &&&(&str, &str, bool, String)| !c.0.starts_with("left") && said(&c.3) != c.2;
+        all.iter().filter(differs).collect()
+    };
+    wait_for("the free ports", || all.iter().all(|c| !c.2 || said(&c.3)));
+    // A few readings more.
+    std::thread::sleep(Duration::from_millis(1600));
+    assert!(wrong().is_empty(), "{:#?}", wrong());
+
+    std::fs::write(dir.join("release"), "").unwrap();
+    wait_for("the release", || there("released-host") && there("released-inside"));
+    // Time for the owner to come back.
+    std::thread::sleep(Duration::from_secs(6));
+    let early: Vec<_> = all.iter().filter(|c| c.0.starts_with("listen") && said(&c.3)).collect();
+    assert!(early.is_empty(), "{early:#?}");
+    let missing = || all.iter().filter(|c| !said(&c.3)).collect::<Vec<_>>();
+    let start = Instant::now();
+    while !missing().is_empty() && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(missing().is_empty(), "never opened: {:#?}", missing());
+    std::fs::write(dir.join("end"), "").unwrap();
+    assert!(child.wait().unwrap().success(), "{}", log.lock().unwrap());
+    assert!(host.wait().unwrap().success());
+}
+
 #[test]
 fn under_sudo_ports_opened_later_are_noticed_both_ways() {
     require_centos7!("python3");

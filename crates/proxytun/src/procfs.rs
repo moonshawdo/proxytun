@@ -26,30 +26,10 @@ pub fn pgrp_of(pid: libc::pid_t) -> Option<libc::pid_t> {
 
 /// Our children as the kernel lists them (its CONFIG_PROC_CHILDREN), whatever
 /// `hidepid` hides. The main thread's, which starts them all and is given the
-/// orphans. Pids are /proc's own, as in `children_of`.
+/// orphans. Pids are /proc's own (see `own_pid`).
 pub fn listed_children() -> std::io::Result<Vec<libc::pid_t>> {
     let list = std::fs::read_to_string(format!("/proc/self/task/{}/children", own_pid()?))?;
     Ok(list.split_whitespace().filter_map(|p| p.parse().ok()).collect())
-}
-
-/// The children of `pid`, zombies included (those /proc shows us: with
-/// `hidepid`, other users' and non-dumpable ones are missing). All pids are
-/// /proc's own (see `own_pid`). An error where one may have been missed.
-pub fn children_of(pid: libc::pid_t) -> std::io::Result<Vec<libc::pid_t>> {
-    let mut out = Vec::new();
-    for e in std::fs::read_dir("/proc")? {
-        let Some(p) = e?.file_name().to_str().and_then(|n| n.parse().ok()) else {
-            continue;
-        };
-        match std::fs::read(format!("/proc/{p}/stat")) {
-            Ok(stat) if parse_stat(&String::from_utf8_lossy(&stat)).is_some_and(|s| s.ppid == pid) => out.push(p),
-            Ok(_) => {}
-            // Out of fds or memory says nothing about `p`; else it has ended, or is hidden.
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM)) => return Err(e),
-            Err(_) => {}
-        }
-    }
-    Ok(out)
 }
 
 /// The calling process's pid as /proc has it: another one than getpid's where

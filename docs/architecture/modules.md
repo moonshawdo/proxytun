@@ -138,7 +138,7 @@ flowchart LR
 | `portwatch.rs` | 每隔 `ports_scan_interval_ms` 读主机和命名空间两侧的监听表，据此增减相应方向的端口转发，排除 proxytun 自己开的监听 |
 | `witness.rs` | 见证进程:double-fork、改名为 `signal-witness`、屏蔽 INT/QUIT/TERM,经管道回答"有哪些待处理信号" |
 | `doctor.rs` | `--doctor`:配置读不了或有错时记一项 FAIL,仍用默认设置检查主机;按真实路径建一次命名空间跑 `true`,报告架构、内核版本、TUN、模式(user namespace 不可用时报告 sudo 模式能否用)、Yama、主机端口、每个代理(按 `[health] timeout_ms` 探测) |
-| `procfs.rs` | 解析 `/proc/<pid>/stat` 里的父进程、进程组、会话(从最后一个 `)` 往后数，程序名含空格和括号也不错位)、一个进程的子进程、自己在 `/proc` 里的 pid、内核版本号，以及用系统调用查一个进程的进程组;信号转发、sudo 助手(校验调用者、加入进程组)、挂载传播方式、端口代理的收尾、自检都用它 |
+| `procfs.rs` | 解析 `/proc/<pid>/stat` 里的父进程、进程组、会话(从最后一个 `)` 往后数，程序名含空格和括号也不错位)、自己的子进程、自己在 `/proc` 里的 pid、内核版本号，以及用系统调用查一个进程的进程组;信号转发、sudo 助手(校验调用者、加入进程组)、挂载传播方式、端口代理的收尾、自检都用它 |
 | `sys.rs` | 几个模块共用的 libc 薄封装:close-on-exec 的管道(sudo 助手、见证进程)、由信号列表构造 `sigset_t`(signals、见证进程、准备进程 exec 前恢复屏蔽)、限时等 fd 可读 `readable_within`(控制通道的 `recv_setup`、sudo 助手、端口代理) |
 
 ### 4.3 `crates/proxytun-core` 各模块
