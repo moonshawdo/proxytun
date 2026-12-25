@@ -13,7 +13,7 @@
 //! Port 53 is never forwarded (DNS must reach the fake-ip DNS), nor are ports
 //! the user excluded.
 
-use crate::accept::{accept_with_slot, Relaying};
+use crate::accept::{accept_with_slot, refuse_busy, Relaying};
 use crate::agent::Agent;
 use crate::state::Shared;
 use anyhow::Result;
@@ -38,6 +38,11 @@ const SYN_RECV: &str = "03";
 
 /// Listening sockets in /proc/net/tcp (`v6` false) or tcp6 format.
 pub fn listening(table: &str, v6: bool) -> Vec<SocketAddr> {
+    local_addrs(table, v6, |state| state == LISTEN)
+}
+
+/// The local addresses of the sockets whose state (hex) is `wanted`.
+fn local_addrs(table: &str, v6: bool, wanted: impl Fn(&str) -> bool) -> Vec<SocketAddr> {
     table
         .lines()
         .skip(1)
@@ -46,7 +51,7 @@ pub fn listening(table: &str, v6: bool) -> Vec<SocketAddr> {
             // `st` (the state), ...: the local address is the 2nd field, the state the 4th.
             let mut f = line.split_whitespace();
             let local = f.nth(1)?;
-            if f.nth(1)? != LISTEN {
+            if !wanted(f.nth(1)?) {
                 return None;
             }
             // `local_address` is `ADDR:PORT` in hex; the port reads as a plain number.
@@ -105,16 +110,51 @@ fn listener_lines(table: &mut impl std::io::Read) -> std::io::Result<String> {
     Ok(text)
 }
 
-/// The host's listening sockets now.
-pub fn host_listeners() -> std::io::Result<Vec<SocketAddr>> {
-    let mut found = read_listeners(&mut std::fs::File::open("/proc/net/tcp")?, false)?;
+/// Whether an open table has a connection (one closed lately included) whose
+/// local address is `addr`.
+pub fn any_connected(table: &mut impl std::io::Read, v6: bool, addr: SocketAddr) -> std::io::Result<bool> {
+    let mut text = String::new();
+    table.read_to_string(&mut text)?;
+    let all = local_addrs(&text, v6, |state| state != LISTEN);
+    Ok(all
+        .iter()
+        .any(|a| (a.ip().to_canonical(), a.port()) == (addr.ip(), addr.port())))
+}
+
+/// The host's tables that there are: tcp, then tcp6, each with whether it is
+/// the latter.
+fn host_tables() -> std::io::Result<Vec<(std::fs::File, bool)>> {
+    let mut tables = vec![(std::fs::File::open("/proc/net/tcp")?, false)];
     match std::fs::File::open("/proc/net/tcp6") {
-        Ok(mut f) => found.extend(read_listeners(&mut f, true)?),
-        // A kernel without IPv6.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(f) => tables.push((f, true)),
+        // A kernel without IPv6, or a sandbox that forbids it: that does not change.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) => {}
         Err(e) => return Err(e),
     }
+    Ok(tables)
+}
+
+/// The host's listening sockets now.
+pub fn host_listeners() -> std::io::Result<Vec<SocketAddr>> {
+    let mut found = Vec::new();
+    for (mut f, v6) in host_tables()? {
+        found.extend(read_listeners(&mut f, v6)?);
+    }
     Ok(found)
+}
+
+/// `any_connected` for the host's tables.
+pub fn host_connected(addr: SocketAddr) -> std::io::Result<bool> {
+    for (mut f, v6) in host_tables()? {
+        if any_connected(&mut f, v6, addr)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What to forward for these host listeners (see the module docs).
@@ -158,8 +198,12 @@ pub fn forwards(listening: &[SocketAddr], exclude: &[u16]) -> Vec<SocketAddr> {
 /// Read the host's listeners now and work out the forwards, at most
 /// `MAX_FORWARDS` (the rest are named in a warning).
 pub fn scan(exclude: &[u16]) -> Vec<SocketAddr> {
-    // Tables that cannot be read count as no listeners.
-    let mut fwd = forwards(&host_listeners().unwrap_or_default(), exclude);
+    let listeners = host_listeners().unwrap_or_else(|e| {
+        tracing::warn!("the host's listening ports cannot all be read, only IPv4 ones are forwarded for now: {e}");
+        let v4 = std::fs::File::open("/proc/net/tcp").and_then(|mut f| read_listeners(&mut f, false));
+        v4.unwrap_or_default()
+    });
+    let mut fwd = forwards(&listeners, exclude);
     if fwd.len() > MAX_FORWARDS {
         let dropped: Vec<String> = fwd.split_off(MAX_FORWARDS).iter().map(|a| a.to_string()).collect();
         tracing::warn!(
@@ -202,6 +246,18 @@ pub async fn serve(listener: TcpListener, addr: SocketAddr, side: Side, sh: Arc<
     };
     loop {
         let (inbound, _, slot) = accept_with_slot(&listener, &sh, &what).await;
+        // Any user of the host may connect to the program's ports: that must not take the
+        // slots its own connections need.
+        let from_host = match side {
+            Side::Host => None,
+            Side::Inside(_) => match sh.from_host_slots.clone().try_acquire_owned() {
+                Ok(s) => Some(s),
+                Err(_) => {
+                    refuse_busy(&sh, inbound, "from the host");
+                    continue;
+                }
+            },
+        };
         let id = sh.next_conn_id();
         let span = tracing::error_span!("conn", id, target = %addr);
         let (sh, side) = (sh.clone(), side.clone());
@@ -209,7 +265,7 @@ pub async fn serve(listener: TcpListener, addr: SocketAddr, side: Side, sh: Arc<
             async move {
                 // Held until the task ends. No table entry to close: these connections never
                 // pass the TUN device.
-                let _slot = slot;
+                let _slots = (slot, from_host);
                 let _relaying = Relaying::new(&sh, None);
                 match side {
                     Side::Host => tracing::info!("routing to the host's own port"),

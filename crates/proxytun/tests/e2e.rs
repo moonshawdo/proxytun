@@ -3980,9 +3980,9 @@ fn running_out_of_fds_for_a_while_does_not_end_port_forwarding() {
     require!("python3");
     let dir = tmp_dir("ports-no-fds");
     // No host ports but our own: those of the tests running meanwhile take fds too.
-    let held: Vec<_> = (0..40).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
-    let ours: Vec<SocketAddr> = held.iter().map(|l| l.local_addr().unwrap()).collect();
-    drop(held);
+    // (Below those the kernel hands out, which another test may be given before we listen.)
+    let ours = (20000..).map(|p| SocketAddr::from(([127, 0, 0, 1], p)));
+    let ours: Vec<_> = ours.filter(|a| TcpListener::bind(a).is_ok()).take(40).collect();
     let others: Vec<u16> = (1..=65535).filter(|p| ours.iter().all(|a| a.port() != *p)).collect();
     let top = format!("{LATE_PORTS}\nhost_ports_exclude = {others:?}");
     let cfg = write_cfg(&dir, "127.0.0.1:1".parse().unwrap(), &top, "");
@@ -4412,6 +4412,181 @@ fn an_unfinished_first_packet_is_delivered_after_the_programs_end() {
     assert_eq!(out.code, 0, "{}", out.dump());
     assert!(!out.stderr.contains("had not passed on"), "{}", out.dump());
     assert_eq!(t.join().unwrap(), b"GET / HTTP/1.1\r\nX-Half: ");
+}
+
+/// A server may take its port well before it listens on it (uvicorn's
+/// `--reload` parent does): neither side's may lose it to the other's.
+#[test]
+fn a_port_bound_but_not_listened_on_yet_is_left_to_its_owner() {
+    require!("python3");
+    let dir = tmp_dir("port-bound");
+    let cfg = write_cfg(&dir, "127.0.0.1:1".parse().unwrap(), LATE_PORTS, "");
+    // One the program has and the host serves, one the other way round.
+    let (inside, outside) = (free_port(), free_port());
+    let script = format!(
+        "import os, socket, time\n\
+         def until(f):\n    \
+             while not os.path.exists('{d}/' + f): time.sleep(0.02)\n\
+         s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
+         s.bind(('127.0.0.1', {inside})); open('{d}/bound', 'w'); until('go')\n\
+         o = socket.create_server(('127.0.0.1', {outside})); until('listen')\n\
+         s.listen(); until('end')\n",
+        d = dir.display()
+    );
+    let host_script = format!(
+        "import os, socket, time\n\
+         s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
+         s.bind(('127.0.0.1', {outside})); open('{d}/host-bound', 'w')\n\
+         while not os.path.exists('{d}/listen'): time.sleep(0.02)\n\
+         s.listen()\n",
+        d = dir.display()
+    );
+    let mut on_host = ChildGuard(Command::new("python3").args(["-c", &host_script]).spawn().unwrap());
+    let (mut child, log) = spawn_bg(&cfg, &["python3", "-c", &script]);
+    wait_for("both", || dir.join("bound").exists() && dir.join("host-bound").exists());
+    let _l = TcpListener::bind(("127.0.0.1", inside)).unwrap();
+    std::fs::write(dir.join("go"), "").unwrap();
+    // A few readings with both wanted.
+    std::thread::sleep(Duration::from_millis(1800));
+    std::fs::write(dir.join("listen"), "").unwrap();
+    std::fs::write(dir.join("end"), "").unwrap();
+    assert!(
+        child.wait().unwrap().success(),
+        "the program's\n{}",
+        log.lock().unwrap()
+    );
+    assert!(on_host.wait().unwrap().success(), "the host's\n{}", log.lock().unwrap());
+}
+
+/// The program's ports are open to every user of the host: their connections
+/// must not use up those the program needs itself.
+#[test]
+fn connections_from_the_host_leave_room_for_the_programs_own() {
+    require!("python3");
+    let mock = start_mock_proxy(start_origin());
+    let dir = tmp_dir("host-flood");
+    let cfg = write_cfg(&dir, mock.addr, LATE_PORTS, "");
+    let port = free_port();
+    let script = format!(
+        "import os, socket, time, urllib.request\n\
+         s = socket.create_server(('127.0.0.1', {port}), backlog=100)\n\
+         while not os.path.exists('{d}/go'): time.sleep(0.02)\n\
+         direct = urllib.request.build_opener(urllib.request.ProxyHandler({{}}))\n\
+         open('{d}/got', 'w').write(direct.open('http://room.test/', timeout=5).read().decode())\n",
+        d = dir.display()
+    );
+    let mut cmd = Command::new("sh");
+    // 16 relays in all.
+    cmd.arg("-c")
+        .arg("ulimit -n 64; exec \"$0\" --no-host-ports -c \"$1\" -- python3 -c \"$2\" 2>/dev/null");
+    cmd.arg(BIN).arg(&cfg).arg(&script);
+    let mut child = ChildGuard(cmd.spawn().unwrap());
+    let mut held = Vec::new();
+    wait_for("the port", || {
+        held.extend(TcpStream::connect(("127.0.0.1", port)));
+        !held.is_empty()
+    });
+    held.extend((0..40).filter_map(|_| TcpStream::connect(("127.0.0.1", port)).ok()));
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::write(dir.join("go"), "").unwrap();
+    assert!(child.wait().unwrap().success(), "refused");
+    assert_eq!(std::fs::read_to_string(dir.join("got")).unwrap(), BODY);
+}
+
+/// Preloaded: /proc/net/tcp6 may not be opened.
+const C_NO_TCP6: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <string.h>
+int open64(const char *path, int flags, int mode) {
+    if (!strcmp(path, "/proc/net/tcp6")) { errno = EACCES; return -1; }
+    return ((int (*)(const char *, int, int))dlsym(RTLD_NEXT, "open64"))(path, flags, mode);
+}
+"#;
+
+/// Without /proc/net/tcp6 (a sandbox may forbid it) the IPv4 ports are
+/// forwarded all the same.
+#[test]
+fn an_unreadable_tcp6_table_costs_only_the_ipv6_ports() {
+    require!("python3", "cc");
+    let dir = tmp_dir("no-tcp6");
+    let cfg = write_cfg(&dir, "127.0.0.1:1".parse().unwrap(), LATE_PORTS, "");
+    let at_start = start_origin();
+    let later = free_port();
+    let script = format!(
+        "import time, urllib.request\n\
+         get = lambda p: urllib.request.urlopen('http://127.0.0.1:%d/' % p, timeout=5).read().decode()\n\
+         print(get({at_start}), flush=True)\n\
+         for _ in range(100):\n    \
+             try: print(get({later})); break\n    \
+             except OSError: time.sleep(0.1)\n"
+    );
+    let (src, lib) = (dir.join("deny.c"), dir.join("deny.so"));
+    std::fs::write(&src, C_NO_TCP6).unwrap();
+    let cc = Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&lib)
+        .arg(&src)
+        .status();
+    assert!(cc.unwrap().success());
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        let l = TcpListener::bind(("127.0.0.1", later)).unwrap();
+        if let Ok((mut c, _)) = l.accept() {
+            read_head(&mut c);
+            let _ = c.write_all(b"HTTP/1.0 200 OK\r\n\r\nlater");
+        }
+    });
+    let env = [("LD_PRELOAD", lib.to_str().unwrap())];
+    let out = run(&cfg, &[], &["python3", "-I", "-c", &script], &env);
+    assert_eq!(out.stdout.trim(), format!("{BODY}\nlater"), "{}", out.dump());
+    assert_eq!(out.code, 0, "{}", out.dump());
+    t.join().unwrap();
+}
+
+/// What former connections leave on the address (TIME_WAIT) is nobody's
+/// claim to the port: a service of the host is reachable again once restarted.
+#[test]
+fn a_restarted_host_service_is_reachable_despite_old_connections() {
+    require!("python3");
+    let serve = |l: TcpListener, n: usize| {
+        for c in l.incoming().take(n) {
+            // Ends first, which leaves the TIME_WAIT on the port's side.
+            let _ = c.unwrap().write_all(b"hi");
+        }
+    };
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let dir = tmp_dir("host-restart");
+    let cfg = write_cfg(&dir, "127.0.0.1:1".parse().unwrap(), LATE_PORTS, "");
+    let script = format!(
+        "import socket, time\n\
+         def get():\n    \
+             try:\n        \
+                 s = socket.create_connection(('127.0.0.1', {port}), 1); r = s.recv(9); s.recv(1); return r\n    \
+             except OSError: return None\n\
+         def until(want):\n    \
+             end = time.time() + 8\n    \
+             while get() != want: assert time.time() < end, want; time.sleep(0.1)\n\
+         assert get() == b'hi'\n\
+         until(None)\n\
+         assert ':{port:04X} ' in open('/proc/net/tcp').read(), 'nothing left on the port'\n\
+         print('down', flush=True); until(b'hi')\n",
+        port = addr.port()
+    );
+    let (mut child, log) = {
+        let t = std::thread::spawn(move || serve(l, 1));
+        let started = spawn_bg(&cfg, &["python3", "-c", &script]);
+        t.join().unwrap();
+        started
+    };
+    wait_for("the close", || {
+        log.lock().unwrap().contains(&format!("host port closed: {addr}"))
+    });
+    let l = TcpListener::bind(addr).unwrap();
+    std::thread::spawn(move || serve(l, 1));
+    assert!(child.wait().unwrap().success(), "{}", log.lock().unwrap());
 }
 
 #[test]

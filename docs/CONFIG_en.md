@@ -209,6 +209,7 @@ the program's connections to those addresses are forwarded to the host (mapping 
 - Limits:
   - Only loopback addresses (`127.x.x.x`, `[::1]`) are opened, so the LAN cannot reach them; but **every user** of the host can, the program's debug ports included. Use `program_ports_exclude` to open only some.
   - TCP only, without port 53; at most 250 addresses at a time.
+  - Connections from the host take at most a quarter of those that may be relayed at once (2048 by default); more are closed with RST immediately.
   - A port already taken on the host cannot be opened (one warn), and is opened once it has been free for about 10 seconds (time for a service of the host to restart). Whole port numbers count: taken on only one of the IPv4 and IPv6 loopbacks, it is not opened on the other either.
   - The port of an upstream proxy (`[[proxies]]`, `--proxy`, `PROXYTUN_PROXY`) on the host's loopback is never opened for the program, which could otherwise pose as the proxy while that is down, and get its password;
     a reload with a new proxy on a port the program already has is refused, and the old config kept.

@@ -31,10 +31,11 @@ pub const TUN_NAME: &CStr = c"tun0";
 /// Packets only travel between the namespace's kernel and proxytun, never
 /// over a real link: the bigger they are, the fewer we handle.
 pub const MTU: u32 = 65520;
-/// Packets the TUN device holds for us; the default 500 is less than one for
-/// each connection there may be. What finds no room is lost: a SYN is sent
-/// again a second later, a reset never, and its relay goes on waiting.
-const QUEUE_LEN: u32 = 2 * crate::state::MAX_RELAYS as u32;
+/// Packets the TUN device holds for us, more than the default 500 for bursts
+/// of connections. What finds no room is lost: a SYN is sent again a second
+/// later, a reset never. Not more still, as nothing but this limits what a
+/// flood of UDP takes: 128 MiB, with packets as big as the MTU.
+const QUEUE_LEN: u32 = 2048;
 
 /// proxytun's own addresses, in the last /24 of `fake_ip_range`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

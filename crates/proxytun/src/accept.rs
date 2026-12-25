@@ -53,18 +53,19 @@ pub async fn accept_with_slot(
         };
         match slot {
             Ok(slot) => return (stream, peer, slot),
-            Err(_) => refuse_busy(sh, stream),
+            Err(_) => refuse_busy(sh, stream, "at all"),
         }
     }
 }
 
-/// A connection over `MAX_RELAYS`: reset at once, so the program fails fast
-/// instead of waiting on a connection nobody serves.
-fn refuse_busy(sh: &Shared, stream: tokio::net::TcpStream) {
+/// A connection over `MAX_RELAYS`, or over what those of its kind may take:
+/// reset at once, so the program (or whoever connected) fails fast instead of
+/// waiting on a connection nobody serves.
+pub fn refuse_busy(sh: &Shared, stream: tokio::net::TcpStream, which: &str) {
     count(&sh.stats.relays_refused, 1);
     if sh.relays_refused_logged.due() {
         tracing::warn!(
-            "as many connections as may be relayed at once are being relayed (see the open-file limit \
+            "as many connections as may be relayed at once ({which}) are being relayed (see the open-file limit \
              at startup): refusing new ones (relays_refused; repeats within {}s not logged)",
             throttle::EVERY.as_secs()
         );

@@ -219,3 +219,40 @@ pub fn listen(addr: SocketAddr) -> Result<TcpListener> {
     }
     Ok(l)
 }
+
+/// Like `listen`, but an error (EADDRINUSE) also where somebody has bound
+/// `addr` and does not listen yet. SO_REUSEADDR, which std sets, would let us
+/// take it, and their listen() would fail. Without it, connections left of
+/// former listeners (TIME_WAIT) are in the way as well: `connected` says
+/// whether there are any on `addr`, which only then need be found out.
+pub fn listen_if_free(addr: SocketAddr, connected: impl FnOnce() -> std::io::Result<bool>) -> Result<TcpListener> {
+    match bind_alone(addr) {
+        Err(e) if e.raw_os_error() == Some(libc::EADDRINUSE) && connected()? => listen(addr),
+        r => Ok(r?),
+    }
+}
+
+/// Bind `addr` without SO_REUSEADDR and listen on it; set only then, for the
+/// next one to bind it while connections of ours are left.
+fn bind_alone(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    use nix::sys::socket::{self, AddressFamily, SockFlag, SockType, SockaddrIn, SockaddrIn6};
+    let new = |family| socket::socket(family, SockType::Stream, SockFlag::SOCK_CLOEXEC, None);
+    let s = match addr {
+        SocketAddr::V4(a) => {
+            let s = new(AddressFamily::Inet)?;
+            socket::bind(s.as_raw_fd(), &SockaddrIn::from(a))?;
+            s
+        }
+        SocketAddr::V6(a) => {
+            let s = new(AddressFamily::Inet6)?;
+            socket::bind(s.as_raw_fd(), &SockaddrIn6::from(a))?;
+            s
+        }
+    };
+    socket::setsockopt(&s, socket::sockopt::ReuseAddr, &true)?;
+    // SAFETY: plain syscall on a socket we own.
+    if unsafe { libc::listen(s.as_raw_fd(), BACKLOG as libc::c_int) } < 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(TcpListener::from(s))
+}

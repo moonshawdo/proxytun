@@ -80,17 +80,19 @@ fn run(sock: OwnedFd) -> ! {
         close_all_but(sock.as_raw_fd());
         libc::chdir(c"/".as_ptr());
         // Before we go non-dumpable, which makes our /proc files root's.
-        let tables: Vec<File> = ["/proc/self/net/tcp", "/proc/self/net/tcp6"]
-            .iter()
-            .filter_map(|p| File::open(p).ok())
-            .collect();
+        let open_tables = || -> Vec<File> {
+            let paths = ["/proc/self/net/tcp", "/proc/self/net/tcp6"];
+            paths.iter().filter_map(|p| File::open(p).ok()).collect()
+        };
+        // Ours opened apart: those we send share their reading position with proxytun's.
+        let (tables, mut ours) = (open_tables(), open_tables());
         let in_proc = crate::procfs::own_pid().unwrap_or(0);
         keep_only_low_ports();
         libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
         let fds: Vec<RawFd> = tables.iter().map(|f| f.as_raw_fd()).collect();
         if send_with_fds(&sock, format!("pid {} {in_proc}", libc::getpid()).as_bytes(), &fds).is_ok() {
             drop(tables);
-            while serve_one(&sock).is_ok() {}
+            while serve_one(&sock, &mut ours).is_ok() {}
         }
         libc::_exit(0)
     }
@@ -153,8 +155,21 @@ fn keep_only_low_ports() {
     }
 }
 
-/// Answer one question; an error when proxytun is gone.
-fn serve_one(sock: &OwnedFd) -> Result<()> {
+/// Whether the namespace whose `tables` (tcp, then tcp6) these are has a
+/// connection on `addr`.
+fn connected(tables: &mut [File], addr: SocketAddr) -> std::io::Result<bool> {
+    for (f, v6) in tables.iter_mut().zip([false, true]) {
+        std::io::Seek::rewind(f)?;
+        if crate::hostports::any_connected(f, v6, addr)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Answer one question; an error when proxytun is gone. `tables` are the
+/// namespace's.
+fn serve_one(sock: &OwnedFd, tables: &mut [File]) -> Result<()> {
     let mut buf = [0u8; 128];
     let (n, _) = recv_with_fds(sock, &mut buf)?;
     ensure!(n > 0, "proxytun is gone");
@@ -164,7 +179,7 @@ fn serve_one(sock: &OwnedFd) -> Result<()> {
         .and_then(|(what, addr)| Some((what, addr.parse().ok()?)))
         .ok_or_else(|| anyhow!("no question of ours"))
         .and_then(|(what, addr): (&str, SocketAddr)| match what {
-            "listen" => netcfg::listen(addr).map(OwnedFd::from),
+            "listen" => netcfg::listen_if_free(addr, || connected(tables, addr)).map(OwnedFd::from),
             "socket" => tcp_socket(addr),
             _ => bail!("no question of ours"),
         });
@@ -374,7 +389,7 @@ mod tests {
         std::thread::spawn(move || {
             let t = File::open("/proc/self/net/tcp").unwrap();
             send_with_fds(&theirs, b"pid 1 1", &[t.as_raw_fd()]).unwrap();
-            while serve_one(&theirs).is_ok() {}
+            while serve_one(&theirs, &mut [File::open("/proc/self/net/tcp").unwrap()]).is_ok() {}
         });
         Agent::connect(ours).unwrap()
     }

@@ -118,6 +118,9 @@ pub struct Shared {
     /// One per connection being relayed, `MAX_RELAYS` at most (fewer when the
     /// open-file limit is low: `app::relay_capacity`).
     pub relay_slots: Arc<tokio::sync::Semaphore>,
+    /// Those that connections from the host to the program's ports may take: a
+    /// quarter of them all.
+    pub from_host_slots: Arc<tokio::sync::Semaphore>,
     /// Held from taking a connection off its accept queue until it has its
     /// slot: to whoever looks under it, a connection is in one or the other.
     pub accepting: Mutex<()>,
@@ -147,6 +150,7 @@ impl Shared {
             accept_failed_logged: Throttle::new(),
             relays_refused_logged: Throttle::new(),
             relay_slots: Arc::new(tokio::sync::Semaphore::new(relays)),
+            from_host_slots: Arc::new(tokio::sync::Semaphore::new(relays.div_ceil(4))),
             accepting: Mutex::new(()),
         }
     }

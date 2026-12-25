@@ -92,7 +92,7 @@ impl ProxyPorts {
         if ports.proxies.contains(&a.port()) {
             return Err(std::io::Error::other("it is the port of an upstream proxy"));
         }
-        let l = netcfg::listen(a).map_err(|e| {
+        let l = netcfg::listen_if_free(a, || hostports::host_connected(a)).map_err(|e| {
             let code = e.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error());
             std::io::Error::from_raw_os_error(code.unwrap_or(libc::EINVAL))
         })?;
@@ -100,8 +100,10 @@ impl ProxyPorts {
         Ok(l)
     }
 
-    fn closed(&self, a: &SocketAddr) {
-        self.lock().program.remove(a);
+    /// The program's that are open now: any other `listen` opened is closed
+    /// again (or could not be served in the end).
+    fn now_open(&self, open: BTreeSet<SocketAddr>) {
+        self.lock().program = open;
     }
 }
 
@@ -268,10 +270,8 @@ pub async fn run(sh: Arc<Shared>, agent: Arc<Agent>, watch: Watch, started: BTre
 }
 
 async fn close_program(program: &mut Served, gone: Vec<SocketAddr>, watch: &Watch) {
-    program.close(gone.clone(), "the program's port on the host").await;
-    for a in &gone {
-        watch.proxy_ports.closed(a);
-    }
+    program.close(gone, "the program's port on the host").await;
+    watch.proxy_ports.now_open(program.addrs());
 }
 
 /// Who listens on the host.
@@ -385,11 +385,13 @@ async fn apply(
     .await?;
     let ports = watch.proxy_ports.clone();
     let (what, side) = ("the program's port reachable on the host", Side::Inside(agent.clone()));
-    program
+    let done = program
         .open(c.new_program, room(host), &side, sh, what, move |addr| {
             Ok(ports.listen(addr))
         })
-        .await
+        .await;
+    watch.proxy_ports.now_open(program.addrs());
+    done
 }
 
 #[cfg(test)]
@@ -460,7 +462,7 @@ mod tests {
         let at = |s: &str| std::iter::once(s.parse::<SocketAddr>().unwrap());
         let l = p.listen("127.0.0.1:0".parse().unwrap()).unwrap();
         let mine = l.local_addr().unwrap();
-        p.closed(&"127.0.0.1:0".parse().unwrap());
+        p.now_open(BTreeSet::new());
         drop(l);
         // However the host's own address is written.
         for ip in [
@@ -482,7 +484,7 @@ mod tests {
         p.reserve(at(&format!("192.0.2.1:{}", mine.port()))).unwrap();
         let _l = p.listen(mine).unwrap();
         assert!(p.reserve(std::iter::once(mine)).is_err(), "the program has it");
-        p.closed(&mine);
+        p.now_open(BTreeSet::new());
         p.reserve(std::iter::once(mine)).unwrap();
     }
 }

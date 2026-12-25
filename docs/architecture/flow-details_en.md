@@ -68,7 +68,7 @@ stateDiagram-v2
   gets an RST per RFC 793.
 - **Sweep.** Each timed state has its own queue ordered by expiry time (Embryonic, Queued, Closed), and the sweep looks only at expired items. Stale items in a queue (the entry has been replaced or its state has changed)
   are recognized by "state + time the state was entered" and skipped. The sweep runs once a second; each round handles at most 4096 expired items under the lock, then releases the lock for 1 ms before continuing,
-  so the tun thread does not stall too long waiting for the lock (tun0's transmit queue holds at most 16384 packets).
+  so the tun thread does not stall too long waiting for the lock (tun0's transmit queue holds at most 2048 packets).
 
 The sustained rate of new connections is capped by the number of keys and LINGER: 1,032,192 (16 × 64512) / 75 s ≈ 13,800 per second.
 
