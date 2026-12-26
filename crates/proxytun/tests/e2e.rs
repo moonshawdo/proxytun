@@ -1073,6 +1073,9 @@ fn unknown_and_misspelt_config_keys_are_warned_about() {
 
 // ------------------------------------------------- lifecycle and signals --
 
+/// Kills a proxytun on drop, and the program with it: a proxytun killed
+/// outright leaves its program running (on purpose), and those of failed tests
+/// would wait for ever.
 struct ChildGuard(std::process::Child);
 
 impl std::ops::Deref for ChildGuard {
@@ -1088,9 +1091,35 @@ impl std::ops::DerefMut for ChildGuard {
 }
 impl Drop for ChildGuard {
     fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            for pid in descendants(self.0.id() as i32) {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// The processes below `pid`: its children, theirs, and so on.
+fn descendants(pid: i32) -> Vec<i32> {
+    let ppid = |p: i32| -> Option<i32> {
+        let stat = std::fs::read(format!("/proc/{p}/stat")).ok()?;
+        let stat = String::from_utf8_lossy(&stat);
+        stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+    };
+    let all = std::fs::read_dir("/proc").unwrap().flatten();
+    let all = all.filter_map(|e| e.file_name().to_str()?.parse().ok());
+    let all: Vec<(i32, i32)> = all.filter_map(|p| Some((p, ppid(p)?))).collect();
+    let mut tree = vec![pid];
+    let mut i = 0;
+    while i < tree.len() {
+        let kids = all.iter().filter(|(_, parent)| *parent == tree[i]);
+        let kids: Vec<i32> = kids.map(|(p, _)| *p).collect();
+        tree.extend(kids);
+        i += 1;
+    }
+    tree.split_off(1)
 }
 
 /// Kills a process on drop (one proxytun leaves behind on purpose).
