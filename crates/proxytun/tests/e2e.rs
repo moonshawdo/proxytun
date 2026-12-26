@@ -4031,7 +4031,8 @@ fn running_out_of_fds_for_a_while_does_not_end_port_forwarding() {
     // More host ports than fds left.
     let before = set_soft_limit(child.id(), libc::RLIMIT_NOFILE as _, 40);
     let _on_host: Vec<_> = ours.iter().map(|a| TcpListener::bind(a).unwrap()).collect();
-    wait_for("no fd being left", || said("Too many open files".into()));
+    // (EMFILE: musl words it differently.)
+    wait_for("no fd being left", || said("(os error 24)".into()));
     set_soft_limit(child.id(), libc::RLIMIT_NOFILE as _, before);
     wait_for("the rest being opened", || {
         ours.iter().all(|a| said(format!("host port reachable inside: {a}\n")))
@@ -4965,10 +4966,11 @@ fn a_program_dialing_our_proxy_itself_does_not_go_through_it_twice() {
 
 // ------------------------------------------------------- observability --
 
-/// The `closed` lines of a log, as maps of their `key=value` fields.
+/// The `closed` lines of a log (its connections', not `host port closed`), as
+/// maps of their `key=value` fields.
 fn closed_lines(log: &str) -> Vec<std::collections::HashMap<String, String>> {
     log.lines()
-        .filter(|l| l.contains(" closed"))
+        .filter(|l| l.contains(": closed"))
         .map(|l| {
             l.split_whitespace()
                 .filter_map(|w| w.split_once('='))
