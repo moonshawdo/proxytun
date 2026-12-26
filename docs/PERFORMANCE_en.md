@@ -6,13 +6,13 @@ This document gives proxytun's benchmark method, results and analysis. The bench
 
 ## Conclusions
 
-- **Throughput**: a single-connection download captured through the TUN runs at about **1.1 GB/s**, about 55% of the same client downloading directly through the same proxy; host port forwarding runs at about 1.2 GB/s.
+- **Throughput**: a single-connection download captured through the TUN runs at about **1.0 GB/s**, about 57% of the same client downloading directly through the same proxy; host port forwarding runs at about 1.1 GB/s.
   This is the ceiling on local loopback with a proxy that is not the bottleneck; real proxies and networks are usually far below it and never hit it.
 - **The bottleneck is the tun thread**: TCP processing in the namespace lands on the thread that writes the TUN, and single-connection throughput is limited by it; about 90% of its time is in kernel mode.
   TUN checksum offload was tried: only about 10% faster, not merged (4.8).
-- **Connection setup**: each new connection costs about **0.5 ms** more than the client doing the SOCKS5 handshake itself.
-- **Fake DNS**: about 4500 sequential queries per second (about 0.22 ms per round trip).
-- **Startup**: `proxytun -- true` takes about 90 ms (creating the namespace, the TUN, the witness process and the port agent).
+- **Connection setup**: each new connection costs about **0.6 ms** more than the client doing the SOCKS5 handshake itself.
+- **Fake DNS**: about 3600 sequential queries per second (about 0.28 ms per round trip).
+- **Startup**: `proxytun -- true` takes about 85 ms (creating the namespace, the TUN, the witness process and the port agent).
 
 ## 1. Test environment
 
@@ -38,7 +38,7 @@ Each test is compared with "the same client doing the same thing without proxytu
 | `fake_dns`: fake DNS | Python in the namespace sends 20000 A queries sequentially, a new domain each time | None (fake DNS exists only in proxytun) |
 | `start_and_exit`: startup | Total time of `proxytun --proxy ... -- true` | None |
 
-Download, connection setup and fake DNS run 3 rounds each and startup runs 10 times; the median is reported, with min–max in parentheses. To run (needs curl and python3):
+Download, connection setup and fake DNS run 3 rounds each and startup runs 10 times, and the median is taken. The figures in section 3 come from 5 passes of the whole suite in a row: the median of the 5 medians, with the min–max of all rounds in parentheses. To run (needs curl and python3):
 
 ```bash
 cargo test --release --test bench -- --ignored --nocapture --test-threads=1
@@ -50,23 +50,23 @@ cargo test --release --test bench -- --ignored --nocapture --test-threads=1
 
 | Path | proxytun | Without proxytun | Ratio |
 |---|---|---|---|
-| Captured through the TUN, via the SOCKS5 proxy | **1131** (1122–1143) | 2047 (2035–2122) | 55% |
-| Host port forwarding | **1194** (1068–1272) | 4062 (2766–4146) | 29% |
+| Captured through the TUN, via the SOCKS5 proxy | **1017** (957–1056) | 1796 (1643–1912) | 57% |
+| Host port forwarding | **1120** (1040–1176) | 3246 (2954–3700) | 35% |
 
 ### 3.2 Connection setup (1000 sequential short connections, ms per connection)
 
 | | Per connection |
 |---|---|
-| proxytun | **1.885** (1.864–1.892) |
-| Client doing its own SOCKS5 handshake | 1.352 (1.314–1.382) |
-| Extra overhead | **about 0.53 ms** |
+| proxytun | **2.155** (1.387–2.272) |
+| Client doing its own SOCKS5 handshake | 1.495 (0.911–1.645) |
+| Extra overhead | **about 0.63 ms** (0.52–0.69 in the 5 passes) |
 
 ### 3.3 Fake DNS and startup
 
 | Test | Result |
 |---|---|
-| 20000 sequential A queries | **4476 queries/s** (3993–4721), about 0.22 ms per round trip |
-| `proxytun --proxy ... -- true` (10 runs) | **87.6 ms** (71.8–116.5) |
+| 20000 sequential A queries | **3557 queries/s** (3160–4378), about 0.28 ms per round trip |
+| `proxytun --proxy ... -- true` (10 runs) | **84.0 ms** (56.0–119.0) |
 
 ## 4. Analysis
 
@@ -74,7 +74,7 @@ cargo test --release --test bench -- --ignored --nocapture --test-threads=1
 
 A connection through the TUN travels an extra leg compared with connecting to the proxy directly: program → namespace kernel → TUN → rewritten by the tun thread → written back to the TUN → kernel → capture listener → relay → proxy.
 The namespace's TCP processing (receiving packets, ACKs, windows) all happens inside the tun thread's `write` calls, and this single thread is the bottleneck (during a download the thread named `tun` uses about 95% CPU, visible in `top -H`).
-Split by utime / stime from `/proc/<pid>/task/<tid>/stat`, the tun thread spends about 8% in user mode and about 88% in kernel mode during a download: proxytun's own packet parsing and rewriting is only a small part;
+Split by utime / stime from `/proc/<pid>/task/<tid>/stat`, the tun thread spends about 8% in user mode and about 88% in kernel mode during a download: proxytun's own code (packet parsing and rewriting) is only about 2% of a core by sampling;
 the time goes mainly into the `read` / `write` system calls, that is, the kernel copying each packet of about 64 KB out and back in, and doing the protocol stack processing for the namespace's TCP connection on this thread.
 So proxytun's single-connection ceiling is about 1 GB/s, independent of the proxy's speed.
 
@@ -82,8 +82,8 @@ This ceiling is reachable only on local loopback with a proxy that is not the bo
 
 ### 4.2 Host port forwarding
 
-Host port forwarding skips the TUN's address rewriting but adds a relay copy: listening socket in the namespace → proxytun → service on the host. A direct connection on loopback runs at about 4 GB/s,
-through proxytun about 1.2 GB/s, which is enough for local services (databases, development servers).
+Host port forwarding skips the TUN's address rewriting but adds a relay copy: listening socket in the namespace → proxytun → service on the host. A direct connection on loopback runs at about 3.2 GB/s,
+through proxytun about 1.1 GB/s, which is enough for local services (databases, development servers).
 
 ### 4.3 Why not zero-copy (splice)
 
@@ -104,8 +104,8 @@ Each relayed connection has a 64 KiB buffer per direction (128 KiB as soon as it
 
 ### 4.5 Per-connection overhead
 
-The extra 0.5 ms or so comes from: an extra TCP handshake in the namespace (program ↔ capture listener, rewritten by the tun thread), accept, lookups in the NAT table and the fake IP pool, rule evaluation,
-and two log lines per connection at the default info level. Connections are dominated by round trips on the proxy side; in real environments this 0.5 ms is usually negligible.
+The extra 0.6 ms or so comes from: an extra TCP handshake in the namespace (program ↔ capture listener, rewritten by the tun thread), accept, lookups in the NAT table and the fake IP pool, rule evaluation,
+and two log lines per connection at the default info level. Connections are dominated by round trips on the proxy side; in real environments this 0.6 ms is usually negligible.
 
 ### 4.6 Scale limits
 

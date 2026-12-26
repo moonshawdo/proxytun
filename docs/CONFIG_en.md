@@ -231,8 +231,8 @@ the program's connections to those addresses are forwarded to the host (mapping 
 
   | | 2000 | 1000 |
   |---|---|---|
-  | Idle host (the same with the default config and with both directions on) | 0.35% | 0.70% |
-  | Both directions on, 200 listeners and 5000 connections on the host | 0.60% | 1.12% |
+  | Idle host (the same with the default config and with both directions on) | 0.39% | 0.76% |
+  | Both directions on, 200 listeners and 5000 connections on the host | 0.71% | 1.55% |
 
 #### Directions and exclude lists together
 

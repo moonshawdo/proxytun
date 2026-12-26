@@ -410,11 +410,11 @@ Benchmarks on the local loopback, comparing "through proxytun" with "without pro
 
 | Test | proxytun | Without proxytun |
 |---|---|---|
-| 1 GiB download, captured on the TUN, through a SOCKS5 proxy | **about 1130 MB/s** | about 2050 MB/s (curl connects to the proxy itself) |
-| 1 GiB download, host port forwarding | **about 1190 MB/s** | about 4060 MB/s (direct to the local port) |
-| Short connections, per connection | **+0.53 ms** | |
-| Fake DNS, sequential A queries | **about 4500/s** | |
-| `proxytun -- true` from start to exit | **about 90 ms** | |
+| 1 GiB download, captured on the TUN, through a SOCKS5 proxy | **about 1020 MB/s** | about 1800 MB/s (curl connects to the proxy itself) |
+| 1 GiB download, host port forwarding | **about 1120 MB/s** | about 3250 MB/s (direct to the local port) |
+| Short connections, per connection | **+0.63 ms** | |
+| Fake DNS, sequential A queries | **about 3600/s** | |
+| `proxytun -- true` from start to exit | **about 85 ms** | |
 
 Single-connection throughput is capped by the `tun` thread (about 95% CPU while downloading) at about 1 GB/s, far above the speed of real proxies and networks. Methodology, more data and analysis: [docs/PERFORMANCE.md](PERFORMANCE_en.md).
 

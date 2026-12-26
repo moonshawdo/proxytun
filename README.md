@@ -410,11 +410,11 @@ cargo test --release --test bench -- --ignored --nocapture --test-threads=1   # 
 
 | 测试 | proxytun | 不经 proxytun |
 |---|---|---|
-| 1 GiB 下载，经 TUN 捕获、经 SOCKS5 代理 | **约 1130 MB/s** | 约 2050 MB/s(curl 自己连代理) |
-| 1 GiB 下载，主机端口转发 | **约 1190 MB/s** | 约 4060 MB/s(直连本机端口) |
-| 短连接，每条 | **+0.53 ms** | |
-| 假 DNS,顺序 A 查询 | **约 4500 次/秒** | |
-| `proxytun -- true` 启动到退出 | **约 90 ms** | |
+| 1 GiB 下载，经 TUN 捕获、经 SOCKS5 代理 | **约 1020 MB/s** | 约 1800 MB/s(curl 自己连代理) |
+| 1 GiB 下载，主机端口转发 | **约 1120 MB/s** | 约 3250 MB/s(直连本机端口) |
+| 短连接，每条 | **+0.63 ms** | |
+| 假 DNS,顺序 A 查询 | **约 3600 次/秒** | |
+| `proxytun -- true` 启动到退出 | **约 85 ms** | |
 
 单连接吞吐的上限在 `tun` 线程(下载时约 95% CPU),约 1 GB/s,远高于真实代理与网络的速度。测试方法、更多数据与分析见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)。
 

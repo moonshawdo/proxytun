@@ -120,7 +120,7 @@ The TUN has no persist flag, so the kernel deletes it when the fd is closed; the
 
   On the main path plain copy is about a third faster; host port forwarding is half as fast, but 1.35 GB/s is enough for local services, and keeping splice just for it is not worth it.
   The main path tops out at about 1 GB/s (a single TUN read/write loop), far above the throughput of a real proxy, so there are no optimizations such as multi-queue TUN or checksum offload.
-  The extra cost per connection is about 0.5 ms (compared with the client doing the SOCKS5 handshake itself; see [PERFORMANCE.md](PERFORMANCE_en.md)).
+  The extra cost per connection is about 0.6 ms (compared with the client doing the SOCKS5 handshake itself; see [PERFORMANCE.md](PERFORMANCE_en.md)).
 - Relay buffers are 64 KiB per direction (each connection takes 128 KiB as soon as it is established). Measured with a 3 GB download through the TUN: 64 KiB about 990 MB/s, 32 KiB about 915 (−8%),
   16 KiB about 750 (−24%), 8 KiB about 545 (−45%); by the criterion "throughput drops by no more than 5%" they are not reduced.
 - When a relay ends with an error (dial failure, an RST from one end, a read/write error), both ends are closed with RST (port forwarding likewise): with a FIN, a program whose download was cut short would read a clean EOF,
