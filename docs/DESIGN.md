@@ -9,7 +9,7 @@
 - 只让**指定命令及其整棵子进程树**的 TCP 走 SOCKS5 / HTTP 代理，并且**把域名带到代理**(Clash 等据此分流)。
 - 对静态链接程序、清空 `LD_PRELOAD` 的程序同样有效。
 - **不使用 ptrace**,因此 strace / gdb / ltrace 可以同时使用(包括 `proxytun -- strace -f prog`、`proxytun -- gdb prog`、从外部 `gdb -p`)。
-- **必须支持 CentOS 7**(内核 3.10、glibc 2.17)。
+- **必须支持 CentOS 7**(内核 3.10、glibc 2.17):推荐由管理员打开 user namespace(7.4 起),运行时不用 sudo。
 
 为什么不用 ptrace(如 graftcp):ptrace 方案拦截系统调用，一个进程同一时刻只能有一个 tracer,所以不能与 strace/gdb 共存。
 为什么不是 tun2proxy:`--unshare` 依赖新版 util-linux 的 `unshare` 命令(CentOS 7 的 2.23.2 缺 `--map-current-user`、`--keep-caps`、`--kill-child`),
@@ -32,7 +32,7 @@ TUN 不设持久标志,fd 关闭即由内核删除;命名空间没有名字，�
 
 ## 3. 权限模型
 
-| | 新系统 | CentOS 7 |
+| | 有 user namespace(新系统，打开后的 CentOS 7) | 没有 |
 |---|---|---|
 | 建命名空间 + TUN | 非特权 user namespace(`unshare(USER\|NET\|NS)`) | proxytun 自动调用 `sudo` 启动最小特权助手 |
 | 程序身份 | uid/gid 映射为自身,exec 时自动失去命名空间内的能力 | exec 前完全降权(附加组 → gid → uid,real/effective/saved 全降) |
@@ -184,7 +184,7 @@ TUN 不设持久标志,fd 关闭即由内核删除;命名空间没有名字，�
 - 进程/线程数:tokio 阻塞线程池上限 64(默认 512)。阻塞任务是 direct 规则对域名的 getaddrinfo、信号转发时问见证(每次最多 1 秒),以及端口转发的定期读监听表、开监听、向端口代理要 socket(它不应答时最多等 5 秒),每个线程都占用户的进程数额度，
   与程序共用。线程在程序运行前就建好第一个，建了就不再因空闲而结束:额度被程序用满时建不出线程，而 tokio 在一个阻塞线程都没有时会 panic,SIGTERM 就转不出去，端口也不再检查。
 - listen backlog:5.4 以前的内核里新网络命名空间的 `somaxconn` 是 128,会把 4096 截断;root 与 sudo 模式在建命名空间时调到 4096,
-  userns 模式无权修改，保持原样。
+  userns 模式无权修改，保持原样(打开 user namespace 的 CentOS 7 即如此：一瞬间超过约 128 条新连接时，多出的可能要等 1 秒左右重传)。
 - 假 IP 映射最多 2^20(约 105 万)条(约 280 MB;超长、含转义字符的域名最坏约 2.3 GB),再大的 `fake_ip_range` 也一样，超出后按回收规则回收;
   池满时的 error 日志每 10 秒最多一条。
 - accept 失败(fd 用尽)、地址改写表满、假 IP 池满：日志都限速为每 10 秒最多一条(`proxytun_core::throttle`)。

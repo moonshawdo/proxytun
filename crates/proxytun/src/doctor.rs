@@ -137,7 +137,7 @@ fn userns_knobs() -> String {
         .filter_map(|(name, path)| Some(format!("{name}={}", std::fs::read_to_string(path).ok()?.trim())))
         .collect();
     if found.is_empty() {
-        "no user namespace sysctls (a kernel before 7.4 on CentOS 7 needs user_namespace.enable=1)".into()
+        "no user namespace sysctls (on CentOS 7, update to a kernel from 7.4 or later)".into()
     } else {
         found.join(", ")
     }

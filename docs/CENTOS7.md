@@ -1,108 +1,102 @@
-# 在 CentOS 7 真机上验证 proxytun
+# 在 CentOS 7 上使用并验证 proxytun
 
 **简体中文** · [English](CENTOS7_en.md)
 
-开发机上已经用"外层 user namespace + `max_user_namespaces=0` + setuid 的假 sudo"模拟了 CentOS 7 的 sudo 模式,
-端到端测试全部通过(gnu 与 musl 静态版本都跑过)。模拟覆盖不到、只能在真机上确认的是:
+CentOS 7 的内核支持 user namespace,只是默认关着(`user.max_user_namespaces=0`)。管理员打开一次之后,proxytun 与在新发行版上一样，
+以普通用户直接运行，**不需要 sudo**。下面的命令都带 `--no-sudo`:user namespace 不可用时直接报错，绝不会去调 sudo。
 
-| 项目 | 为什么模拟不了 |
+端到端测试在新内核上全部通过;测试覆盖不到、只能在真机上确认的是:
+
+| 项目 | 为什么在开发机上测不了 |
 |---|---|
-| 3.10 内核上 root 建网络命名空间、TUN、ioctl 配地址与路由、`/proc` 字段 | 容器和模拟都共用宿主机的 6.18 内核 |
-| 真 sudo 1.8.23 的行为(进程组、`closefrom`、`requiretty`、密码提示) | 模拟用的是自己写的假 sudo |
+| 3.10 内核上普通用户建 user / 网络 / 挂载命名空间、TUN、ioctl 配地址与路由、`/proc` 字段 | 开发机是 6.18 内核，容器也共用它 |
 | SELinux enforcing 下 bind-mount `resolv.conf`、TUN 设备访问 | 开发机没有 SELinux |
 
-请按下面的顺序执行,把每一步的输出发回来。`HOST:PORT` 换成你的代理。
+请按下面的顺序执行，把每一步的输出发回来。`HOST:PORT` 换成你的代理。
 
-## 0. 准备
+## 0. 打开 user namespace(管理员做一次)
+
+需要 7.4 或更新的内核(`uname -r` 为 `3.10.0-693` 或更大);7.3 及更早的即使加启动参数,普通用户也建不了挂载命名空间，请先 `yum update kernel` 并重启。
 
 ```bash
-# 开发机上构建静态版本,拷到 el7
-./scripts/build-static.sh
-scp dist/proxytun-x86_64-linux-musl el7:/tmp/proxytun
-# el7 上:sudo 会以 root 执行这个文件,所以装到只有 root 能写的位置(不要从家目录运行)
-sudo install -o root -g root -m 0755 /tmp/proxytun /usr/local/bin/proxytun && rm /tmp/proxytun
+# 以 root 执行
+echo 'user.max_user_namespaces = 15000' > /etc/sysctl.d/99-userns.conf
+sysctl --system
 ```
 
-## 1. 环境信息
+- 不需要改内核启动参数;重启后仍有效，可用 `sysctl user.max_user_namespaces` 确认。
+- 安全影响：所有本机用户都能建 user namespace,可以触到更多内核代码，历史上有过借此提权的漏洞，这是红帽默认关闭的原因。
+  请让内核保持更新;多人共用、不信任本机用户的机器请先评估。
+- 撤销：删掉这个文件，再执行 `sysctl -w user.max_user_namespaces=0`。
+
+## 1. 准备与环境信息
 
 ```bash
+# 开发机上构建静态版本，拷到 el7
+./scripts/build-static.sh
+scp dist/proxytun-x86_64-linux-musl el7:proxytun
+# el7 上：不需要 root,放在哪个目录都行
+mkdir -p ~/bin && mv ~/proxytun ~/bin/ && chmod 755 ~/bin/proxytun && export PATH=~/bin:$PATH
 uname -r; cat /etc/centos-release
-cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo "no max_user_namespaces (kernel before 7.4)"
-sudo -V | head -1
-sudo grep -E '^\s*Defaults.*(use_pty|requiretty)' /etc/sudoers /etc/sudoers.d/* 2>/dev/null
-getenforce 2>/dev/null
+sysctl user.max_user_namespaces user.max_net_namespaces user.max_mnt_namespaces   # 预期都大于 0
+ls -l /dev/net/tun; getenforce
 ```
 
 ## 2. 自检
 
 ```bash
-proxytun --doctor --proxy socks5://HOST:PORT
+proxytun --doctor --no-sudo --proxy socks5://HOST:PORT
 ```
 
-预期:报告将使用 **sudo** 模式,并说明 user namespace 为什么不可用;代理连通性 OK。
+预期:`namespace` 一行是 `rootless: user namespace + network namespace + TUN work`;代理连通性 OK。
 
 ## 3. 基本代理
 
 ```bash
-proxytun --proxy socks5://HOST:PORT -- curl -sI https://example.com
+proxytun --no-sudo --proxy socks5://HOST:PORT -- curl -sI https://example.com
 ```
 
 预期:
-- 先有一行 `WARN ... user namespaces are not usable here: ...; asking sudo to create the namespace (--no-sudo refuses)`,然后 sudo 要密码;
+- 不要密码，也没有 `user namespaces are not usable here`;
 - curl 返回 `HTTP/... 200`;
 - 日志里有 `conn{id=1 target=Domain("example.com", 443)}`:代理收到的是域名。
 
 ## 4. 程序的身份与看到的网络
 
 ```bash
-proxytun --proxy socks5://HOST:PORT -- sh -c 'id; grep -E "^Cap(Prm|Eff)" /proc/self/status; cat /etc/resolv.conf; getent hosts example.com; ip -br addr; ip route'
-ulimit -u; umask; proxytun --proxy socks5://HOST:PORT -- sh -c 'ulimit -u; umask'
-proxytun --proxy socks5://HOST:PORT -- cat /proc/sys/net/core/somaxconn
+proxytun --no-sudo --proxy socks5://HOST:PORT -- sh -c 'id; grep -E "^Cap(Prm|Eff)" /proc/self/status; cat /etc/resolv.conf; getent hosts example.com; ip -br addr; ip route'
+proxytun --no-sudo --proxy socks5://HOST:PORT -- sudo -n true; echo "exit=$?"
 ```
 
 预期:
-- 最后一行是 `4096`(3.10 内核上新网络命名空间默认 128,会让成批的连接等 SYN 重传;这一项开发机测不了);
-- 倒数第 2–3 行(程序里的值)与再往前两行(你自己 shell 的值)相同:程序拿到的是你的进程数上限和 umask,不是 sudo 给 root 的(CentOS 7 的 `20-nproc.conf` 对 root 不限);
-- `id` 是你自己的 uid、gid 和附加组(不是 root);
+- `id` 是你自己的 uid 和 gid(不是 root);附加组显示为 `nfsnobody` / 65534,只是没有映射，访问权限仍然有效;
 - `CapPrm` / `CapEff` 全为 0;
 - `nameserver 198.19.255.53`;`example.com` 解析为 `198.18.x.x`;
-- 只有 `lo` 和 `tun0`(`198.19.255.1/24`),默认路由走 `tun0`。
-
-## 4a. 不能借 proxytun 提权
-
-```bash
-sudo /usr/local/bin/proxytun --proxy socks5://HOST:PORT -- id; echo "exit=$?"   # 绝对路径:secure_path 里没有 /usr/local/bin
-proxytun --proxy socks5://HOST:PORT -- sudo -n true; echo "exit=$?"
-proxytun --proxy socks5://HOST:PORT -- grep NoNewPrivs /proc/self/status
-```
-
-预期:
-- 第一条输出 `proxytun refuses to run as root through sudo ...`,`exit=2`,`id` 没有运行;
-- 第二条里 sudo 报 `The "no new privileges" flag is set ...` 一类的错误,退出码非 0(程序里的 setuid 程序不能提权);
-- 第三条输出 `NoNewPrivs:	1`。
+- 只有 `lo` 和 `tun0`(`198.19.255.1/24`),默认路由走 `tun0`;
+- 最后的 sudo 报错，退出码非 0:程序里的 setuid 程序不能提权。
 
 ## 5. 运行期间没有 root 进程
 
 一个终端:
 
 ```bash
-proxytun --proxy socks5://HOST:PORT -- sleep 60
+proxytun --no-sudo --proxy socks5://HOST:PORT -- sleep 60
 ```
 
 另一个终端:
 
 ```bash
-pstree -pu $(pgrep -f 'proxytun --proxy' | head -1)
-ps -o user,pid,ppid,pgid,sid,cmd --ppid $(pgrep -f 'proxytun --proxy' | head -1)
+pstree -pu $(pgrep -f 'proxytun --no-sudo' | head -1)
+ps -o user,pid,ppid,pgid,sid,cmd --ppid $(pgrep -f 'proxytun --no-sudo' | head -1)
 ```
 
-预期:进程树里只有你的用户(sudo 和特权助手已经退出);`sleep` 的父进程是 proxytun,进程组(PGID)与 proxytun 相同;另有一个自成会话的 `port-agent`(端口代理),属正常。
+预期：进程树里只有你的用户;`sleep` 的父进程是 proxytun,进程组(PGID)与 proxytun 相同;另有一个自成会话的 `port-agent`(端口代理),属正常。
 
 ## 6. 调试工具
 
 ```bash
-proxytun --proxy socks5://HOST:PORT -- strace -f -e trace=connect curl -s -o /dev/null https://example.com
-proxytun --proxy socks5://HOST:PORT -- gdb -batch -nx -ex 'break connect' -ex run -ex 'bt 1' -ex delete -ex continue \
+proxytun --no-sudo --proxy socks5://HOST:PORT -- strace -f -e trace=connect curl -s -o /dev/null https://example.com
+proxytun --no-sudo --proxy socks5://HOST:PORT -- gdb -batch -nx -ex 'break connect' -ex run -ex 'bt 1' -ex delete -ex continue \
     --args curl -s -o /dev/null -w '%{http_code}\n' https://example.com
 ```
 
@@ -111,10 +105,10 @@ proxytun --proxy socks5://HOST:PORT -- gdb -batch -nx -ex 'break connect' -ex ru
 ## 7. 信号
 
 ```bash
-proxytun --proxy socks5://HOST:PORT -- sleep 100      # 按 Ctrl+C
+proxytun --no-sudo --proxy socks5://HOST:PORT -- sleep 100      # 按 Ctrl+C
 echo "exit=$?"                                           # 预期 130,立即退出
-proxytun --proxy socks5://HOST:PORT -- sleep 100 &
-sleep 3; kill %1; wait; echo "exit=$?"                   # 预期 143(sleep 被 SIGTERM 终止)
+proxytun --no-sudo --proxy socks5://HOST:PORT -- sleep 100 &
+sleep 3; kill %1; wait %1; echo "exit=$?"                # 预期 143(sleep 被 SIGTERM 终止)
 ```
 
 ## 8. 退出后没有残留
@@ -125,13 +119,15 @@ grep nameserver /etc/resolv.conf   # 预期与运行前相同
 ls -ld /tmp/proxytun-* 2>/dev/null # 预期没有输出
 ```
 
-## 出问题时请附上
+## 已知限制
 
-- 加 `-vv --log-file ~/proxytun.log` 重跑那一步,发回日志;
-- SELinux 为 Enforcing 时:`sudo ausearch -m avc -ts recent`;
-- 启用了 devtoolset(`scl enable devtoolset-N`)时,PATH 上排在前面的 `sudo` 是它的包装脚本;proxytun 跳过它，直接用
-  setuid 的 `/usr/bin/sudo`,`--doctor` 的 `sudo mode` 一行会显示实际用的路径;
-- sudo 模式的启动过程不能用 `strace -f` 跟踪：以你的身份跟踪时 sudo 拿不到 root(报 `effective uid is not 0`);
-  以 root 跟踪时特权助手发现自己被跟踪会拒绝运行(这是有意的)。请用 `-vv` 日志;要看程序的系统调用，用第 6 节的
-  `proxytun -- strace -f ...`,或在启动后 `strace -p <proxytun 的 pid>`;
-- 如果报 `sudo: sorry, you must have a tty to run sudo`:说明 sudoers 有 `requiretty`,请从交互终端运行(不要经 cron 或无 tty 的 ssh)。
+3.10 内核给新网络命名空间的 `somaxconn` 是 128,而 user namespace 里无权调大(sudo 模式可以):程序在一瞬间新建的连接超过约 128 条时，
+多出的可能要等 1 秒左右的 SYN 重传，不会失败。一般使用碰不到。
+
+## 出问题时
+
+- `cannot create a user namespace`:`ENOSPC` 或 `EINVAL` 多半是第 0 步没有生效，或内核早于 7.4;`EPERM` 可能是 SELinux 受限用户、
+  容器的 seccomp 限制，或内核太旧;
+- 加 `-vv --log-file ~/proxytun.log` 重跑那一步，发回日志;
+- SELinux 为 Enforcing 时，以 root 执行 `ausearch -m avc -ts recent`,发回输出;
+- 不带 `--no-sudo` 时,user namespace 不可用会回退到 sudo 模式，见 [ARCHITECTURE 第 5 节](architecture/privilege.md)。

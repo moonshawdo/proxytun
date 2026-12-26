@@ -9,7 +9,7 @@
 - Send only the TCP of **the given command and its entire child process tree** through a SOCKS5 / HTTP proxy, and **carry domain names to the proxy** (Clash and the like route on them).
 - Works the same for statically linked programs and for programs that clear `LD_PRELOAD`.
 - **No ptrace**, so strace / gdb / ltrace can be used at the same time (including `proxytun -- strace -f prog`, `proxytun -- gdb prog`, and `gdb -p` from outside).
-- **Must support CentOS 7** (kernel 3.10, glibc 2.17).
+- **Must support CentOS 7** (kernel 3.10, glibc 2.17): preferably with user namespaces turned on by the administrator (from 7.4), so that running needs no sudo.
 
 Why not ptrace (graftcp, for one): a ptrace-based tool intercepts system calls, and a process can have only one tracer at a time, so it cannot coexist with strace/gdb.
 Why not tun2proxy: its `--unshare` depends on the `unshare` command of a recent util-linux (CentOS 7's 2.23.2 lacks `--map-current-user`, `--keep-caps`, `--kill-child`)
@@ -32,7 +32,7 @@ The TUN has no persist flag, so the kernel deletes it when the fd is closed; the
 
 ## 3. Privilege model
 
-| | Recent systems | CentOS 7 |
+| | With user namespaces (recent systems, CentOS 7 once turned on) | Without |
 |---|---|---|
 | Creating the namespaces + TUN | Unprivileged user namespace (`unshare(USER\|NET\|NS)`) | proxytun invokes `sudo` itself to start a minimal privileged helper |
 | Program identity | uid/gid mapped to the user's own; capabilities inside the namespace are lost automatically at exec | Full privilege drop before exec (supplementary groups → gid → uid, real/effective/saved all dropped) |
@@ -184,7 +184,7 @@ The TUN has no persist flag, so the kernel deletes it when the fd is closed; the
 - Processes/threads: the tokio blocking thread pool is capped at 64 (default 512). The blocking tasks are getaddrinfo for domain names under direct rules, asking the witness during signal forwarding (at most 1 second each) and, for port forwarding, reading the listeners at intervals, opening listeners and asking the port agent for sockets (at most 5 seconds if it does not answer); every thread counts against the user's process quota,
   shared with the program. The first thread is created before the program runs, and none ends for being idle: once the program has used up the quota no thread can be created, and tokio panics when it has no blocking thread at all, so a SIGTERM would not be passed on nor the ports checked any more.
 - listen backlog: on kernels before 5.4, `somaxconn` in a new network namespace is 128, which truncates 4096; root and sudo modes raise it to 4096 when creating the namespace,
-  and userns mode has no permission to change it, so it stays as is.
+  and userns mode has no permission to change it, so it stays as is (CentOS 7 with user namespaces on is such a case: beyond some 128 new connections at one instant, the rest may wait about a second for a retransmit).
 - Fake IP mappings are capped at 2^20 (about 1.05 million) entries, about 280 MB (at worst about 2.3 GB with overlong domain names containing escaped characters), however large `fake_ip_range` is; beyond that, mappings are reclaimed under the reclaim rules;
   at most one error log line per 10 seconds when the pool is full.
 - accept failures (fds exhausted), a full NAT table, a full fake IP pool: their logs are all rate-limited to at most one line per 10 seconds (`proxytun_core::throttle`).

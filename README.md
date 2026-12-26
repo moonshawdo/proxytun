@@ -18,7 +18,7 @@ proxytun --proxy socks5://172.25.32.1:7897 gdb --args ./my-program
 |---|---|
 | proxychains-ng(LD_PRELOAD) | 静态链接程序无效;程序启动子进程时清空 `LD_PRELOAD` 就逃出去了 |
 | graftcp(ptrace) | 一个进程同一时刻只能有一个 tracer,不能与 strace / gdb / ltrace 同时使用 |
-| tun2proxy `--unshare` | 依赖新版 util-linux 的 `unshare` 命令和非特权 user namespace,CentOS 7 上两者都没有;所有 TCP 都经代理，不处理本机回环服务 |
+| tun2proxy `--unshare` | 依赖新版 util-linux 的 `unshare` 命令(CentOS 7 没有)和非特权 user namespace(CentOS 7 默认关闭);所有 TCP 都经代理，不处理本机回环服务 |
 | 全局 TUN / 透明代理 | 需要 root,并且接管整台机器的流量 |
 
 proxytun 把程序放进一个**私有网络命名空间**,命名空间唯一的出口是 proxytun 持有的 TUN 设备。命名空间是进程属性,fork/exec 时由内核继承，
@@ -42,7 +42,7 @@ proxytun(主机网络，普通用户)
 - **保留域名**:代理收到的是域名而不是假 IP;程序直连字面 IP 时按 IP 规则处理，并尽量从首包恢复域名。
 - **整棵进程树**:子进程、孙进程、`env -i` 清空环境后 exec 的程序、静态链接程序，全部在命名空间里。
 - **调试工具可用**:`proxytun -- strace -f ...`、`proxytun -- gdb ...`、`proxytun -- ltrace ...`,也可以 `strace -f proxytun -- ...`,或从外部 `gdb -p`。
-- **无需 root**:有非特权 user namespace 时直接用;没有时(CentOS 7)自动通过 `sudo` 启动一个短命的特权助手，程序仍以你自己的身份(uid、gid、附加组)运行，之后没有任何 root 进程。
+- **无需 root**:有非特权 user namespace 时直接用;没有时自动通过 `sudo` 启动一个短命的特权助手，程序仍以你自己的身份(uid、gid、附加组)运行，之后没有任何 root 进程。
 - **DNS 全接管**:UDP 与 TCP、`/etc/resolv.conf` 与硬编码的 `8.8.8.8` 都由假 DNS 应答;AAAA、HTTPS、SVCB 本地答空，避免绕过假 IP;MX/TXT 等从主机转发给上游。
 - **规则与负载均衡**:`domain-suffix` / `domain-keyword` / `domain` / `ip-cidr` / `final`,动作 `proxy` / `direct` / `block`;
   6 种均衡策略，主动健康检查，故障转移，全部不可用时断开(**不会静默直连**)。目标被代理拒绝不算代理故障。
@@ -233,7 +233,7 @@ members = ["hk", "jp"]
 | 情况 | 怎么建命名空间 | 程序的身份 |
 |---|---|---|
 | 有非特权 user namespace(大多数新发行版、WSL2) | 自己建，无需任何权限 | 你自己(uid/gid 映射为自身) |
-| 没有(CentOS 7 默认、`max_user_namespaces=0`、AppArmor 限制) | 调 `sudo` 启动特权助手 | 你自己(含附加组),能力全部清空 |
+| 没有(`max_user_namespaces=0`,CentOS 7 默认如此，[可以打开](#在-centos-7-上使用);AppArmor 限制) | 调 `sudo` 启动特权助手 | 你自己(含附加组),能力全部清空 |
 | 以 root 登录后运行 proxytun | 直接建(不用 user namespace) | root(完整能力) |
 
 sudo 模式下，特权助手只做建命名空间这一件事，建好后立即退出，之后没有 root 进程。它的安全边界(只为运行 sudo 的那个进程服务、
@@ -364,17 +364,25 @@ proxytun -c proxytun.toml ltrace -f ./prog
 
 ### 在 CentOS 7 上使用
 
-1. 用 `scripts/build-static.sh` 在新机器上构建静态二进制，拷到 CentOS 7,按[运行模式](#运行模式)一节的方法安装到 `/usr/local/bin`。
-2. 先运行 `proxytun --doctor --proxy socks5://代理IP:端口`。CentOS 7 默认没有非特权 user namespace,应报告会使用 sudo 模式。
-3. 实际代理一次，确认整条链路通:
-   ```bash
-   proxytun --proxy socks5://代理IP:端口 getent hosts example.com      # 应得到 198.18.x.x
-   proxytun -v --proxy socks5://代理IP:端口 curl -sI https://example.com
-   ```
-   curl 正常返回，日志里有 `asking sudo` 和 `target=Domain("example.com", 443)`,就说明 sudo 模式工作、代理收到的是域名。
+CentOS 7 的内核支持 user namespace,只是默认关着。打开之后与新发行版一样用 user namespace 模式，运行时**不需要 sudo**:
 
-**验证情况**:sudo 模式在开发机上用"外层 user namespace + `max_user_namespaces=0` + setuid 的假 sudo"模拟 CentOS 7 并全部通过;
-**CentOS 7 真机**(3.10 内核、真实 sudo 1.8.23、SELinux)尚未验证。逐步验证的方法见 [docs/CENTOS7.md](docs/CENTOS7.md),欢迎反馈结果。
+1. 由管理员以 root 做一次(需要 **7.4 或更新**的内核，即 `3.10.0-693` 起;更早的请先升级):
+   ```bash
+   echo 'user.max_user_namespaces = 15000' > /etc/sysctl.d/99-userns.conf
+   sysctl --system
+   ```
+   这会让所有本机用户都能建 user namespace,内核的攻击面随之变大(红帽默认关闭的原因),请让内核保持更新。
+2. 用 `scripts/build-static.sh` 在新机器上构建静态二进制，拷到 CentOS 7,放在哪个目录都行。
+3. 运行 `proxytun --doctor --no-sudo --proxy socks5://代理IP:端口`,`namespace` 一行应为 `rootless: ... work`。
+4. 实际代理一次，确认整条链路通(`--no-sudo` 保证任何情况下都不会去调 sudo):
+   ```bash
+   proxytun --no-sudo --proxy socks5://代理IP:端口 getent hosts example.com      # 应得到 198.18.x.x
+   proxytun --no-sudo -v --proxy socks5://代理IP:端口 curl -sI https://example.com
+   ```
+   curl 正常返回，日志里有 `target=Domain("example.com", 443)`,就说明代理收到的是域名。
+
+**验证情况**:user namespace 模式在新内核上测试通过;**CentOS 7 真机**(3.10 内核、SELinux)尚未验证。
+逐步验证的方法见 [docs/CENTOS7.md](docs/CENTOS7.md),欢迎反馈结果。
 
 ## 测试
 
@@ -473,7 +481,7 @@ CHANGELOG.md           各版本的改动(英文),即 Release 的发布说明
 
 | 现象 | 排查 |
 |---|---|
-| `user namespaces are not usable here` 后 `sudo failed` | 没有非特权 user namespace,sudo 也没成功：确认能 sudo,或按[运行模式](#运行模式)配置免密规则;`--doctor` 会说明原因 |
+| `user namespaces are not usable here` 后 `sudo failed` | 没有非特权 user namespace,sudo 也没成功:CentOS 7 上[打开 user namespace](#在-centos-7-上使用) 即可不用 sudo;否则确认能 sudo,或按[运行模式](#运行模式)配置免密规则;`--doctor` 会说明原因 |
 | `open /dev/net/tun: Permission denied` | 管理员限制了 TUN 设备(这时不会改用 sudo);容器里加 `--device /dev/net/tun` |
 | `proxytun refuses to run as root through sudo` | 不要 `sudo proxytun`:以自己的身份运行,proxytun 需要时会自己调 sudo |
 | sudo 模式报 `security context` / `traced` / `syscall filter` / `session keyring` | sudoers 设了 `ROLE`/`TYPE`、开了 `intercept` / `log_subcmds`,或容器禁止了 keyctl:去掉这些设置，或在容器的 seccomp 配置中放行 keyctl |

@@ -24,7 +24,7 @@ inside it the user is "root" with all capabilities, but those capabilities apply
 
 When the program is `exec`ed, its uid is not 0, so the kernel clears its capabilities in the namespace: the program is an ordinary user, as usual.
 
-Some systems do not let unprivileged users create user namespaces: CentOS 7 defaults to `user.max_user_namespaces=0`, and AppArmor on Ubuntu 24.04 takes away the capabilities inside them.
+Some systems do not let unprivileged users create user namespaces: CentOS 7 defaults to `user.max_user_namespaces=0` (the administrator can turn them on from 7.4), and AppArmor on Ubuntu 24.04 takes away the capabilities inside them.
 There proxytun instead uses sudo to start a short-lived privileged helper that creates the namespaces (section 5).
 
 ## 0.3 Mount namespaces and bind mounts

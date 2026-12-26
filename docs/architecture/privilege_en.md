@@ -11,7 +11,7 @@
 | Mode | When | Who builds the namespace | The program's identity |
 |---|---|---|---|
 | userns | Unprivileged user namespaces are available (most recent distributions, WSL2) | The setup process, with no privileges at all | The original user (uid/gid mapped to itself), no capabilities after exec |
-| sudo | They are not (CentOS 7 by default, `max_user_namespaces=0`, AppArmor taking the capabilities away) | The privileged helper started by sudo | The original user (with supplementary groups), capabilities cleared, `no_new_privs` |
+| sudo | They are not (`max_user_namespaces=0`, as on CentOS 7 until turned on; AppArmor taking the capabilities away) | The privileged helper started by sudo | The original user (with supplementary groups), capabilities cleared, `no_new_privs` |
 | root | Run after logging in as root (or `su -`) | The setup process (no user namespace) | root, full capabilities |
 
 ```mermaid

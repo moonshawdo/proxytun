@@ -24,7 +24,7 @@ proxytun 正是利用这一点：把程序放进一个新建的网络命名空�
 
 程序 `exec` 时，因为它的 uid 不是 0,内核会清掉它在命名空间里的能力：程序和平时一样是普通用户。
 
-有的系统不允许普通用户建 user namespace:CentOS 7 默认 `user.max_user_namespaces=0`,Ubuntu 24.04 的 AppArmor 会收走其中的能力。
+有的系统不允许普通用户建 user namespace:CentOS 7 默认 `user.max_user_namespaces=0`(7.4 起管理员可以打开),Ubuntu 24.04 的 AppArmor 会收走其中的能力。
 这时 proxytun 改用 sudo 启动一个短命的特权助手来建命名空间(第 5 节)。
 
 ## 0.3 挂载命名空间与 bind mount

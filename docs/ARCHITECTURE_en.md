@@ -29,4 +29,4 @@ Other documents:
 | [CONFIG.md](CONFIG_en.md) | Every config option: meaning, default, how it takes effect, examples and common errors |
 | [PERFORMANCE.md](PERFORMANCE_en.md) | Performance test method, results and analysis |
 | [DESIGN.md](DESIGN_en.md) | Design decisions and their reasons |
-| [CENTOS7.md](CENTOS7_en.md) | Steps for verifying sudo mode on a real CentOS 7 machine |
+| [CENTOS7.md](CENTOS7_en.md) | Steps for turning user namespaces on in CentOS 7 and verifying on a real machine |

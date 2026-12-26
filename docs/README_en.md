@@ -18,7 +18,7 @@ proxytun --proxy socks5://172.25.32.1:7897 gdb --args ./my-program
 |---|---|
 | proxychains-ng (LD_PRELOAD) | No effect on statically linked programs; a program that clears `LD_PRELOAD` when it starts a child process escapes |
 | graftcp (ptrace) | A process can have only one tracer at a time, so it cannot be used together with strace / gdb / ltrace |
-| tun2proxy `--unshare` | Depends on the `unshare` command from a recent util-linux and on unprivileged user namespaces; CentOS 7 has neither. All TCP goes through the proxy; loopback services on the local machine are not handled |
+| tun2proxy `--unshare` | Depends on the `unshare` command from a recent util-linux (not in CentOS 7) and on unprivileged user namespaces (off by default there). All TCP goes through the proxy; loopback services on the local machine are not handled |
 | Global TUN / transparent proxy | Needs root, and takes over the whole machine's traffic |
 
 proxytun puts the program in a **private network namespace** whose only exit is a TUN device held by proxytun. A namespace is a process attribute, inherited through the kernel on fork/exec,
@@ -42,7 +42,7 @@ How it works (with a primer, flow diagrams and a description of each module): [d
 - **Domain names preserved**: the proxy receives the domain, not the fake IP; when the program connects straight to a literal IP, IP rules apply, and the domain is recovered from the first packet where possible.
 - **The whole process tree**: children, grandchildren, programs exec'd after `env -i` clears the environment, statically linked programs — all are in the namespace.
 - **Debugging tools work**: `proxytun -- strace -f ...`, `proxytun -- gdb ...`, `proxytun -- ltrace ...`; also `strace -f proxytun -- ...`, or `gdb -p` from outside.
-- **No root needed**: unprivileged user namespaces are used directly when available; when not (CentOS 7), a short-lived privileged helper is started through `sudo` automatically. The program still runs as you (uid, gid, supplementary groups), and no root process remains afterwards.
+- **No root needed**: unprivileged user namespaces are used directly when available; when not, a short-lived privileged helper is started through `sudo` automatically. The program still runs as you (uid, gid, supplementary groups), and no root process remains afterwards.
 - **All DNS taken over**: UDP and TCP, `/etc/resolv.conf` and a hard-coded `8.8.8.8` are all answered by the fake DNS; AAAA, HTTPS and SVCB get an empty local answer so they cannot bypass the fake IP; MX/TXT and the like are forwarded from the host to the upstream.
 - **Rules and load balancing**: `domain-suffix` / `domain-keyword` / `domain` / `ip-cidr` / `final`, actions `proxy` / `direct` / `block`;
   6 balancing strategies, active health checks, failover, disconnect when none is available (**never a silent direct connection**). A target refused by the proxy does not count as a proxy failure.
@@ -233,7 +233,7 @@ a problem with the proxy itself (cannot connect or connect timeout, SOCKS5 greet
 | Situation | How the namespaces are created | The program's identity |
 |---|---|---|
 | Unprivileged user namespaces available (most recent distributions, WSL2) | By proxytun itself, no privileges needed | You (uid/gid mapped to yourself) |
-| Not available (CentOS 7 default, `max_user_namespaces=0`, AppArmor restrictions) | `sudo` is called to start the privileged helper | You (including supplementary groups), all capabilities cleared |
+| Not available (`max_user_namespaces=0`, the CentOS 7 default, which [can be changed](#using-it-on-centos-7); AppArmor restrictions) | `sudo` is called to start the privileged helper | You (including supplementary groups), all capabilities cleared |
 | proxytun run after logging in as root | Directly (no user namespace) | root (full capabilities) |
 
 In sudo mode the privileged helper does one thing only, creating the namespaces, and exits as soon as they exist; no root process remains afterwards. Its security boundary (it serves only the process that ran sudo,
@@ -364,17 +364,25 @@ When the program connects straight to one of the proxies in `[[proxies]]` (`curl
 
 ### Using it on CentOS 7
 
-1. Build the static binary with `scripts/build-static.sh` on a newer machine, copy it to CentOS 7, and install it to `/usr/local/bin` as described in [Run modes](#run-modes).
-2. First run `proxytun --doctor --proxy socks5://proxy-ip:port`. CentOS 7 has no unprivileged user namespaces by default, so it should report that sudo mode will be used.
-3. Proxy something for real to confirm the whole chain works:
-   ```bash
-   proxytun --proxy socks5://proxy-ip:port getent hosts example.com      # should give 198.18.x.x
-   proxytun -v --proxy socks5://proxy-ip:port curl -sI https://example.com
-   ```
-   If curl returns normally and the log has `asking sudo` and `target=Domain("example.com", 443)`, sudo mode works and the proxy receives the domain.
+CentOS 7's kernel supports user namespaces; they are just off by default. Once on, proxytun uses user namespace mode as on recent distributions, and running it **needs no sudo**:
 
-**Verification status**: sudo mode was run on a development machine simulating CentOS 7 with "an outer user namespace + `max_user_namespaces=0` + a setuid fake sudo", and everything passed;
-**a real CentOS 7 machine** (3.10 kernel, real sudo 1.8.23, SELinux) has not been verified yet. For step-by-step verification see [docs/CENTOS7.md](CENTOS7_en.md); results are welcome.
+1. Once, as root, by the administrator (needs a kernel from **7.4 or later**, `3.10.0-693` on; update older ones first):
+   ```bash
+   echo 'user.max_user_namespaces = 15000' > /etc/sysctl.d/99-userns.conf
+   sysctl --system
+   ```
+   This lets every local user create user namespaces, which exposes more of the kernel to them (why Red Hat has it off): keep the kernel updated.
+2. Build the static binary with `scripts/build-static.sh` on a newer machine and copy it to CentOS 7, into any directory.
+3. Run `proxytun --doctor --no-sudo --proxy socks5://proxy-ip:port`; the `namespace` line should say `rootless: ... work`.
+4. Proxy something for real to confirm the whole chain works (`--no-sudo` makes sure sudo is never called):
+   ```bash
+   proxytun --no-sudo --proxy socks5://proxy-ip:port getent hosts example.com      # should give 198.18.x.x
+   proxytun --no-sudo -v --proxy socks5://proxy-ip:port curl -sI https://example.com
+   ```
+   If curl returns normally and the log has `target=Domain("example.com", 443)`, the proxy receives the domain.
+
+**Verification status**: user namespace mode passes its tests on recent kernels; **a real CentOS 7 machine** (3.10 kernel, SELinux) has not been verified yet.
+For step-by-step verification see [docs/CENTOS7.md](CENTOS7_en.md); results are welcome.
 
 ## Testing
 
@@ -473,7 +481,7 @@ CHANGELOG.md           changes per version, used as the release notes
 
 | Symptom | What to check |
 |---|---|
-| `user namespaces are not usable here` followed by `sudo failed` | No unprivileged user namespaces, and sudo did not succeed either: make sure you can sudo, or set up a passwordless rule as in [Run modes](#run-modes); `--doctor` explains why |
+| `user namespaces are not usable here` followed by `sudo failed` | No unprivileged user namespaces, and sudo did not succeed either: on CentOS 7, [turn user namespaces on](#using-it-on-centos-7) and sudo is not needed; otherwise make sure you can sudo, or set up a passwordless rule as in [Run modes](#run-modes); `--doctor` explains why |
 | `open /dev/net/tun: Permission denied` | The administrator restricted the TUN device (sudo is not tried in this case); in a container add `--device /dev/net/tun` |
 | `proxytun refuses to run as root through sudo` | Do not `sudo proxytun`: run it as yourself; proxytun calls sudo itself when it needs to |
 | sudo mode reports `security context` / `traced` / `syscall filter` / `session keyring` | sudoers sets `ROLE`/`TYPE` or enables `intercept` / `log_subcmds`, or the container forbids keyctl: remove those settings, or allow keyctl in the container's seccomp profile |

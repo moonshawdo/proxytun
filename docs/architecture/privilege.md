@@ -11,7 +11,7 @@
 | 模式 | 什么时候 | 谁建命名空间 | 程序的身份 |
 |---|---|---|---|
 | userns | 有非特权 user namespace(大多数新发行版、WSL2) | 准备进程，无需任何权限 | 原用户(uid/gid 映射为自身),exec 后没有能力 |
-| sudo | 没有(CentOS 7 默认、`max_user_namespaces=0`、AppArmor 收走能力) | sudo 启动的特权助手 | 原用户(含附加组),能力清空,`no_new_privs` |
+| sudo | 没有(`max_user_namespaces=0`,CentOS 7 未打开时如此;AppArmor 收走能力) | sudo 启动的特权助手 | 原用户(含附加组),能力清空,`no_new_privs` |
 | root | 以 root 登录(或 `su -`)后运行 | 准备进程(不建 user namespace) | root,能力完整 |
 
 ```mermaid

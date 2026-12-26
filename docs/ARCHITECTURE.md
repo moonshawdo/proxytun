@@ -29,4 +29,4 @@
 | [CONFIG.md](CONFIG.md) | 每个配置项的说明、默认值、生效方式、示例与常见报错 |
 | [PERFORMANCE.md](PERFORMANCE.md) | 性能测试方法、结果与分析 |
 | [DESIGN.md](DESIGN.md) | 设计决策与理由 |
-| [CENTOS7.md](CENTOS7.md) | 在 CentOS 7 真机上验证 sudo 模式的步骤 |
+| [CENTOS7.md](CENTOS7.md) | 在 CentOS 7 上打开 user namespace 并在真机上验证的步骤 |
