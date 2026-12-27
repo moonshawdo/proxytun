@@ -9,6 +9,9 @@ one here.
 
 ## v0.2.0
 
+Loopback ports are now forwarded while the program runs, not only at startup, and in
+both directions if you ask for it.
+
 ### 🐞 Fixes
 
 - What the program sent just before it ended is delivered before proxytun exits, for 2
@@ -23,15 +26,31 @@ one here.
 
 ### ✨ New features
 
-- Host ports opened after startup are reachable from the program too, by default
-  within about 2 seconds, and closed ones go away; no restart needed. In sudo mode,
-  ports below 1024 are still forwarded only if they were listening at startup.
-- `program_ports_forward = true` opens the TCP ports the program listens on on the
-  host's loopback (login callbacks, dev servers), never on an outward address. Off by
-  default, as every user of the host can then connect to them. Leave out single ports
-  with `program_ports_exclude`; `--no-program-ports` turns it off for one run.
-- `ports_scan_interval_ms` (default 2000) sets how often to check for ports opened
-  and closed, in both directions; 1000 suits login callbacks and the like.
+- **Host to program**: host ports opened after startup are reachable from the program
+  too, by default within about 2 seconds, and closed ones go away; no restart needed.
+- **Program to host**, off by default: `program_ports_forward = true` opens the TCP ports
+  the program listens on on the host's loopback (login callbacks, dev servers), never on
+  an outward address. Every user of the host can then connect to them. Leave out single
+  ports with `program_ports_exclude`; `--no-program-ports` turns it off for one run.
+- `ports_scan_interval_ms` (default 2000) sets how often to check for ports opened and
+  closed, in both directions; 1000 suits login callbacks and the like.
+
+### 🚀 Improvements
+
+- CentOS 7 without sudo: the docs now show how the administrator turns user namespaces
+  on, once, with one sysctl (kernel from 7.4). sudo mode stays as the fallback, and
+  `--no-sudo` rules it out. See `docs/CENTOS7_en.md`.
+- `--doctor` no longer suggests a boot parameter on CentOS 7 kernels before 7.4, where it
+  does not help: they need an update.
+
+### ⚠️ Known limitations
+
+- Checking for ports costs some CPU even when idle: about 0.4% of one core with the
+  defaults, 0.8% at 1000 ms. None with both directions off: set
+  `host_ports_forward = false` and leave `program_ports_forward` off.
+- In sudo mode, host ports below 1024 are forwarded only if they were listening at
+  startup.
+- Not yet verified on a real CentOS 7 machine.
 
 ## v0.1.0
 
